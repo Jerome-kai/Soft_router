@@ -1,0 +1,62 @@
+# Astrill VPN 软路由 on a NanoPi R4S
+
+Build a wired OpenWrt gateway for the devices you want on Astrill. Plug its WAN port into your current router and its LAN port into a computer, switch, or separate Wi-Fi access point. Devices on your original router keep their usual connection.
+
+**Before buying hardware**, generate a WireGuard profile in your Astrill account, select a server, and test the profile on a computer using the same ISP connection. Confirm that the public IPv4 changes, then disconnect that computer's VPN before using the profile on the router. This build uses standard WireGuard. If your connection requires Astrill StealthVPN or RouterPro, choose a build that supports that protocol before buying this board. [Astrill profile instructions](https://astrill.com/wiki/Astrill_Setup_Manual:How_to_setup_WireGuard_on_Linux) · [Astrill IP check](https://www.astrill.com/what-is-my-ip)
+
+## Bill of materials
+
+| Qty | Part | USD |
+|---:|---|---:|
+| 1 | FriendlyElec NanoPi R4S, standard 4 GB version, “No unique MAC address”, with fitted metal case. Two gigabit Ethernet ports. Select the standard R4S for the firmware below. | $85 ($75 board + $10 case) |
+| 1 | 32 GB Class 10 microSD card | $15.99 vendor option |
+| 1 | Regulated 5 V / 3 A USB-C supply including cable, with a plug for your country | $10–18 estimated |
+| 2 | Cat5e or Cat6 patch cables, one each for WAN and LAN | $4–10 total estimated |
+| | **Core hardware total before delivery and tax** | **$115–129** |
+
+You also need a computer with Ethernet, a microSD reader, Python 3.8+ and the OpenSSH client for setup. Reuse existing accessories or budget about $5–12 for a reader and $10–20 for a USB Ethernet adapter. For Wi-Fi, reuse a separate access point or a spare router with AP mode. For more wired ports, add a gigabit switch and cables. Your current Astrill subscription covers the profile. [Board, power specification, case and card options](https://www.friendlyelec.com/index.php?route=product/product&product_id=284)
+
+## Prepare the gateway
+
+1. In the Astrill member area, open **VPN Services → WireGuard configurations**. Download the tested server profile to a private directory on your computer. Keep the file out of Git. It contains your VPN private key. [Astrill instructions](https://astrill.com/wiki/Astrill_Setup_Manual:How_to_setup_WireGuard_on_Linux)
+2. Download the standard **OpenWrt 25.12.6 R4S squashfs image**. The filename ends in `friendlyarm_nanopi-r4s-squashfs-sysupgrade.img.gz`. Compare the compressed file's SHA-256 with the release listing. For this exact file it is `16f938d365e267b08e82694000abb346f046f9a43257eac2fb0298126fdfd70e`. Write the image to a **blank microSD** using an image writer such as balenaEtcher. Confirm the selected card because flashing erases it. Insert it into the powered-off R4S. [OpenWrt image and checksum](https://downloads.openwrt.org/releases/25.12.6/targets/rockchip/armv8/) · [OpenWrt R4S installation guide](https://openwrt.org/toh/friendlyarm/nanopi_r4s_v1)
+3. Leave WAN unplugged. Connect only the setup computer to the port marked **LAN**, disable its Wi-Fi temporarily, and power up the R4S. Open `http://192.168.1.1` over that direct cable. Set the root password in LuCI. Under **Network → Interfaces → LAN → Edit**, set the IPv4 address to **192.168.77.1**, netmask **255.255.255.0**. Save and apply. Renew the computer's DHCP lease, reopen LuCI at the new address and confirm the change if prompted. If your upstream LAN already uses this subnet, choose a different unused /24 and pass its router address with `--router` in every command below.
+4. Connect **existing router LAN → R4S WAN**. Keep the setup computer on **R4S LAN**. The existing router must offer DHCP on its LAN. Check the R4S WAN status in LuCI for an address and default gateway. During this initial setup, the stock OpenWrt LAN can use the ISP directly. Wait until verification is complete to connect household devices.
+
+## Install
+
+In a terminal in the installer directory, substitute the actual path to the exported profile. On Windows, use `py -3` in place of `python3` if needed.
+
+```sh
+python3 install-astrill.py --check ~/Downloads/astrill.conf
+python3 install-astrill.py --router 192.168.77.1 --profile ~/Downloads/astrill.conf
+```
+
+The first command checks the local file. The second logs into the router over SSH, installs WireGuard from the official package feed when needed, saves the three original config files in `/root/astrill-before-install`, applies the new settings and reboots. Authenticate with the router's root password or SSH key. The installer reads your Astrill profile locally and sends the required fields through that SSH connection. It needs no Astrill account password.
+
+OpenWrt supplies LAN DHCP. LAN clients receive the profile's IPv4 DNS servers, or Cloudflare `1.1.1.1` if the profile has none. A policy routing rule sends incoming LAN IPv4 traffic into WireGuard. The firewall allows LAN forwarding only toward the VPN and blocks client DNS queries to the router itself. IPv6 advertisements and DHCPv6 are disabled on LAN. The router uses its ordinary uplink for its own package downloads, time synchronization and endpoint DNS. Check the VPN exit from a **client**.
+
+## Verify before connecting other devices
+
+1. After the reboot, renew the setup computer's DHCP lease. With Wi-Fi and any other VPN disconnected, confirm its default gateway is `192.168.77.1`. Open a new public website, then run the status command below. Expect a recent handshake, increasing transfer counters, a default route via `astrill` in table 51820, and forwarding destination `astrill`.
+2. On that computer, compare its current public IPv4 to the Astrill exit you tested earlier. Use a DNS leak test to check the reported resolver operator. The ISP resolver should be absent. An IPv6 connectivity test should show no public IPv6 on this LAN. [Astrill IP check](https://www.astrill.com/what-is-my-ip) · [DNS leak test](https://www.dnsleaktest.com/) · [IPv6 test](https://test-ipv6.com/)
+3. Test the kill switch with **WAN still plugged in**. Use the commands below to stop the tunnel, try a new HTTPS connection by numeric IPv4 from the client, and bring the tunnel back. The HTTPS check must fail while the tunnel is stopped. Local SSH must still work. After starting the tunnel, repeat the public IP check and confirm browsing returns.
+
+```sh
+python3 install-astrill.py --router 192.168.77.1 --status
+ssh root@192.168.77.1 ifdown astrill
+curl -4 --noproxy '*' --connect-timeout 5 --max-time 8 https://1.1.1.1/
+ssh root@192.168.77.1 ifup astrill
+```
+
+For wireless devices, connect the R4S LAN to a separate access point in bridge/AP mode using the AP manufacturer's uplink port. Disable DHCP on that AP and use a distinct SSID, such as `Home-Astrill`. Connect one phone, disable cellular for the test, and repeat the IP check before connecting the rest.
+
+## Change server or recover
+
+To change servers, generate another full-tunnel IPv4 profile and rerun the install command with its path. A refresh uses the saved baseline and checks whether the network, DHCP or firewall settings have changed since the previous install. To diagnose a missing handshake, check the WAN address, router time, and whether the same profile works from your ISP. Disconnect the other test client before retrying. If the router has internet but package installation fails, verify its clock and package-feed reachability.
+
+To return to the pre-install settings, disconnect downstream clients, keep the wired setup computer connected and run the command below. It restores the saved network, DHCP and firewall files and reboots. This replaces subsequent edits to those files and re-enables the original direct internet path. Installed WireGuard packages stay available. If the card becomes inaccessible, a fresh OpenWrt image on a second card provides independent recovery.
+
+```sh
+python3 install-astrill.py --router 192.168.77.1 --restore
+```
