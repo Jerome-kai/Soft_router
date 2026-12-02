@@ -1,10 +1,14 @@
-# Astrill VPN 软路由 on a NanoPi R4S
+# Astrill VPN 软路由 on a NanoPi R5C or R4S
 
-Build a wired OpenWrt gateway for the devices you want on Astrill. Plug its WAN port into your current router and its LAN port into a computer, switch, or separate Wi-Fi access point. Devices on your original router keep their usual connection.
+The NanoPi R5C can provide both Ethernet and Wi-Fi for your Astrill devices. Connect its WAN port to your current router and use its LAN port for the initial setup. Devices on your original router keep their usual connection.
 
 **Before buying hardware**, generate a WireGuard profile in your Astrill account, select a server, and test the profile on a computer using the same ISP connection. Confirm that the public IPv4 changes, then disconnect that computer's VPN before using the profile on the router. This build uses standard WireGuard. If your connection requires Astrill StealthVPN or RouterPro, choose a build that supports that protocol before buying this board. [Astrill profile instructions](https://astrill.com/wiki/Astrill_Setup_Manual:How_to_setup_WireGuard_on_Linux) · [Astrill IP check](https://www.astrill.com/what-is-my-ip)
 
 ## Bill of materials
+
+For the **NanoPi R5C 2 GB RAM / 32 GB eMMC Wi-Fi bundle**, get the board with its case, RTL8822CE M.2 card and matching antennas. The same image also supports the 4 GB R5C. Use a 32 GB Class 10 microSD, a regulated 5 V / 3 A USB-C supply, two Ethernet cables, and a computer with Ethernet, a card reader, Python 3.8+ and OpenSSH. Both USB-A data ports are available for NAS drives. Use the powered enclosure described below for two disks. [FriendlyElec R5C hardware and wireless specifications](https://wiki.friendlyelec.com/wiki/index.php/NanoPi_R5C)
+
+### Alternative wired R4S build
 
 | Qty | Part | USD |
 |---:|---|---:|
@@ -28,13 +32,15 @@ The R4S has two USB-A 3.0 data ports and uses a separate USB-C power input. A po
 ## Prepare the gateway
 
 1. In the Astrill member area, open **VPN Services → WireGuard configurations**. Download the tested server profile to a private directory on your computer. Keep the file out of Git. It contains your VPN private key. [Astrill instructions](https://astrill.com/wiki/Astrill_Setup_Manual:How_to_setup_WireGuard_on_Linux)
-2. Download the standard **OpenWrt 25.12.6 R4S squashfs image**. The filename ends in `friendlyarm_nanopi-r4s-squashfs-sysupgrade.img.gz`. Compare the compressed file's SHA-256 with the release listing. For this exact file it is `16f938d365e267b08e82694000abb346f046f9a43257eac2fb0298126fdfd70e`. Write the image to a **blank microSD** using an image writer such as balenaEtcher. Confirm the selected card because flashing erases it. Insert it into the powered-off R4S. [Download the R4S microSD image](https://downloads.openwrt.org/releases/25.12.6/targets/rockchip/armv8/openwrt-25.12.6-rockchip-armv8-friendlyarm_nanopi-r4s-squashfs-sysupgrade.img.gz) · [Release checksums](https://downloads.openwrt.org/releases/25.12.6/targets/rockchip/armv8/) · [OpenWrt R4S installation guide](https://openwrt.org/toh/friendlyarm/nanopi_r4s_v1)
-3. Leave WAN unplugged. Connect only the setup computer to the port marked **LAN**, disable its Wi-Fi temporarily, and power up the R4S. Open `http://192.168.1.1` over that direct cable. Set the root password in LuCI. Under **Network → Interfaces → LAN → Edit**, set the IPv4 address to **192.168.77.1**, netmask **255.255.255.0**. Save and apply. Renew the computer's DHCP lease, reopen LuCI at the new address and confirm the change if prompted. If your upstream LAN already uses this subnet, choose a different unused /24 and pass its router address with `--router` in every command below.
-4. Connect **existing router LAN → R4S WAN**. Keep the setup computer on **R4S LAN**. The existing router must offer DHCP on its LAN. Check the R4S WAN status in LuCI for an address and default gateway. During this initial setup, the stock OpenWrt LAN can use the ISP directly. Wait until verification is complete to connect household devices.
+2. For the **R5C**, run `python3 install-astrill.py --download-firmware r5c` on your computer, or choose **r5c → Download verified SD image** in the desktop wizard. The downloader verifies the pinned SHA-256 before saving `R5S-R5C-Series-FriendlyWrt-25.12.img.gz`. Write that compressed image to a **blank microSD** with balenaEtcher. Confirm the target carefully because flashing erases the selected card. Insert the card into the powered-off R5C. This setup boots from microSD and leaves the 32 GB eMMC available. [FriendlyElec release](https://github.com/friendlyarm/Actions-FriendlyWrt/releases/tag/FriendlyWrt-2026-10-13) · [Manufacturer boot guide](https://wiki.friendlyelec.com/wiki/index.php/NanoPi_R5C)
+
+   For the **R4S**, run `python3 install-astrill.py --download-firmware r4s` or download the standard **OpenWrt 25.12.6 R4S squashfs image**. The filename ends in `friendlyarm_nanopi-r4s-squashfs-sysupgrade.img.gz`. Compare the compressed file's SHA-256 with the release listing. For this exact file it is `16f938d365e267b08e82694000abb346f046f9a43257eac2fb0298126fdfd70e`. Write the image to a **blank microSD** using an image writer such as balenaEtcher. Confirm the selected card because flashing erases it. Insert it into the powered-off R4S. [Download the R4S microSD image](https://downloads.openwrt.org/releases/25.12.6/targets/rockchip/armv8/openwrt-25.12.6-rockchip-armv8-friendlyarm_nanopi-r4s-squashfs-sysupgrade.img.gz) · [Release checksums](https://downloads.openwrt.org/releases/25.12.6/targets/rockchip/armv8/) · [OpenWrt R4S installation guide](https://openwrt.org/toh/friendlyarm/nanopi_r4s_v1)
+3. Leave WAN unplugged. Connect only the setup computer to the port marked **LAN**, disable its Wi-Fi temporarily, and power up the NanoPi. Open **`http://192.168.2.1` on the R5C** (stock login `root`, password `password` or blank) or `http://192.168.1.1` on the R4S over that direct cable. Set the root password in LuCI. Under **Network → Interfaces → LAN → Edit**, set the IPv4 address to **192.168.77.1**, netmask **255.255.255.0**. Save and apply. Renew the computer's DHCP lease, reopen LuCI at the new address and confirm the change if prompted. If your upstream LAN already uses this subnet, choose a different unused /24 and pass its router address with `--router` in every command below.
+4. Connect **existing router LAN → NanoPi WAN**. Keep the setup computer on **NanoPi LAN**. The existing router must offer DHCP on its LAN. Check the WAN status in LuCI for an address and default gateway. During this initial setup, the stock OpenWrt LAN can use the ISP directly. Wait until verification is complete to connect household devices.
 
 ## Install with the desktop wizard
 
-Download and extract the complete project. Keep the installer, `setup_wizard.py` and the `luci` and `gateway` folders together. After the [first-boot steps](#prepare-the-gateway), open a desktop terminal in the project folder and run the following command. On Windows you can use `py -3` instead.
+Download and extract the complete project. Keep all extracted files together. After the [first-boot steps](#prepare-the-gateway), open a desktop terminal in the project folder and run the following command. On Windows you can use `py -3` instead.
 
 ```sh
 python3 install-astrill.py --wizard
@@ -104,9 +110,13 @@ curl -4 --noproxy '*' --connect-timeout 5 --max-time 8 https://1.1.1.1/
 ssh root@192.168.77.1 ifup astrill
 ```
 
+On the **R5C Wi-Fi bundle**, install the card and attach its antennas before power-on. The wizard and `--profile` automatically configure the detected factory radio. After reboot, join **Home-Astrill** with the unique password shown by the installer. The AP uses WPA2-AES on 2.4 GHz (channel 1, 20 MHz) and bridges clients to the same protected LAN as the Ethernet jack. Verify checks that the running AP belongs to that bridge. Turn cellular off on one phone and repeat the exit-IP and tunnel-stop tests above over Wi-Fi. Recover the password over SSH with `python3 install-astrill.py --wifi-info`. Subsequent profile refreshes preserve the wireless settings. To keep an existing radio setup or install without a card, uncheck the Wi-Fi option in the wizard or add `--wired-only` to `--profile`.
+
 For wireless devices, connect the R4S LAN to a separate access point in bridge/AP mode using the AP manufacturer's uplink port. Disable DHCP on that AP and use a distinct SSID, such as `Home-Astrill`. Connect one phone, disable cellular for the test, and repeat the IP check before connecting the rest.
 
 ## Add one or two USB drives for local file sharing
+
+On the R5C image, first stop **samba4** and disable its autostart in **System → Startup**. The stock image ships with its own Samba service. The NAS setup checks that it is stopped before installing the managed private shares.
 
 1. With the VPN gateway already installed, connect the powered enclosure to a USB-A port. From your computer, run the installer below in a terminal. It adds OpenWrt's USB, filesystem and SMB packages and opens an interactive SSH session. You can install support now and rerun the command when your drives arrive.
 2. Match the listed size, filesystem and UUID to your disk. Select a volume, choose **Drive1** or **Drive2**, and confirm. On first use, set a dedicated password for **astrillnas**. Repeat for a second volume or press Enter to finish. Reusing the same slot and UUID after an interrupted setup is supported.

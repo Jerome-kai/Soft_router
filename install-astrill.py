@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Configure a dedicated OpenWrt 25.12 NanoPi R4S over its LAN SSH connection."""
+"""Configure a dedicated NanoPi R5C or R4S gateway over its LAN SSH connection."""
 
 import argparse
 import base64
@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 
+from firmware import IMAGES, download
 from gateway.profile_reader import parse_profile
 
 
@@ -24,9 +25,13 @@ COMMON = r"""
 set -eu
 umask 077
 die() { echo "$1" >&2; exit 1; }
-[ "$(cat /tmp/sysinfo/board_name)" = "friendlyarm,nanopi-r4s" ] || die "Expected a standard NanoPi R4S."
+board=$(cat /tmp/sysinfo/board_name)
 . /etc/openwrt_release
-case "$DISTRIB_ID/$DISTRIB_RELEASE" in OpenWrt/25.12.*) ;; *) die "Expected official OpenWrt 25.12.x." ;; esac
+case "$board/$DISTRIB_ID/$DISTRIB_RELEASE" in
+    friendlyarm,nanopi-r4s/OpenWrt/25.12.*) ;;
+    friendlyelec,nanopi-r5c/OpenWrt/25.12.5|friendlyarm,nanopi-r5c/OpenWrt/25.12.5) ;;
+    *) die "Use the project firmware for the NanoPi R5C or standard R4S." ;;
+esac
 """
 
 MUTATE = r"""
@@ -53,14 +58,86 @@ schedule_reboot() {
 }
 """
 
+WIFI_STAGE = r"""
+wifi_setup=0
+if [ "${board##*,}" = nanopi-r5c ] && [ "$auto_wifi" = yes ] && [ ! -e "$backup/wifi-applied" ]; then
+    [ -z "$(uci changes wireless)" ] || die "Apply or discard pending wireless changes first."
+    set -- /sys/class/ieee80211/*
+    [ "$#" = 1 ] && [ -d "$1" ] || die "Expected one detected Wi-Fi radio. Check the card and antennas, or choose wired-only setup."
+    iw phy "${1##*/}" info > "$stage/radio"
+    grep -Eq '^[[:space:]]*\* AP$' "$stage/radio" &&
+    grep -E '2412 MHz' "$stage/radio" | grep -Evq 'disabled|no IR' ||
+        die "The Wi-Fi driver must support access-point mode on channel 1. Check the card and regulatory settings."
+    [ "$(uci -q get network.lan.device)" = br-lan ] || die "Expected the stock br-lan bridge for wireless LAN clients."
+    [ "$(uci -q get wireless.radio0.type)" = mac80211 ] &&
+    [ "$(uci -q get wireless.default_radio0.device)" = radio0 ] &&
+    [ "$(uci -q get wireless.default_radio0.mode)" = ap ] &&
+    [ "$(uci -q get wireless.default_radio0.network)" = lan ] &&
+    ! uci -q get 'wireless.@wifi-iface[1]' >/dev/null &&
+    ! uci -q get 'wireless.@wifi-device[1]' >/dev/null ||
+        die "Expected one factory radio and LAN access point. Keep custom Wi-Fi with wired-only setup."
+    cp /etc/config/wireless "$stage/wireless"
+    wifi_key=$(hexdump -v -n 12 -e '1/1 "%02x"' /dev/urandom)
+    [ "${#wifi_key}" = 24 ] || die "Unable to generate the Wi-Fi password."
+    uci -c "$stage" -t "$stage/delta" batch <<WIFI
+set wireless.radio0.band='2g'
+set wireless.radio0.channel='1'
+set wireless.radio0.htmode='HT20'
+set wireless.radio0.disabled='0'
+set wireless.default_radio0.disabled='0'
+set wireless.default_radio0.ssid='Home-Astrill'
+set wireless.default_radio0.network='lan'
+set wireless.default_radio0.mode='ap'
+set wireless.default_radio0.encryption='psk2+ccmp'
+set wireless.default_radio0.key='$wifi_key'
+commit wireless
+WIFI
+    wifi_setup=1
+fi
+"""
+
+WIFI_INFO = r"""
+[ -f /root/astrill-before-install/wifi-applied ] || die "This installer has not configured a Wi-Fi network here."
+printf 'Wi-Fi name: %s\n' "$(uci get wireless.default_radio0.ssid)"
+printf 'Wi-Fi password: %s\n' "$(uci get wireless.default_radio0.key)"
+"""
+
+WIFI_VERIFY = r"""
+if [ -f /root/astrill-before-install/wifi-applied ]; then
+    ssid=$(uci get wireless.default_radio0.ssid)
+    up=0
+    for iface in $(iw dev | awk '$1 == "Interface" {print $2}'); do
+        [ -d "/sys/class/net/$lan_dev/brif/$iface" ] || continue
+        info=$(iw dev "$iface" info)
+        echo "$info" | grep -Eq '^[[:space:]]*type AP$' || continue
+        live_ssid=$(echo "$info" | sed -n 's/^[[:space:]]*ssid //p')
+        [ "$live_ssid" != "$ssid" ] || up=1
+    done
+    [ "$up" = 1 ] || die "Wi-Fi is not up on the protected LAN. Check the radio in LuCI > Network > Wireless, then retry."
+    echo "Wi-Fi access point $ssid verified on $lan_dev."
+fi
+"""
+
 INSTALL = r"""
+mkdir "$stage/delta"
+""" + WIFI_STAGE + r"""
 [ "$(uci -q get network.wan.proto)" = dhcp ] || die "This build expects a DHCP uplink."
 [ "$(uci -q get network.lan.proto)" = static ] || die "Expected a static LAN address."
 [ "$(uci -q get dhcp.lan.interface)" = lan ] || die "Expected the stock LAN DHCP configuration."
 [ "$(uci -q get dhcp.lan.ignore || echo 0)" != 1 ] || die "Enable LAN DHCP first."
 # This appliance starts from the stock firewall. Refreshes always use the original baseline.
 if [ ! -d "$backup" ]; then
-    cmp -s /etc/config/firewall /rom/etc/config/firewall || die "Start with a fresh OpenWrt firewall configuration."
+    case "$board" in
+        *,nanopi-r5c)
+            # The vendor first-boot script sets Reject-IPv6.enabled from WAN IPv6.
+            # These are the two resulting stock UCI exports on the pinned image.
+            stock=$(uci export firewall | sha256sum)
+            case "${stock%% *}" in
+                38a33818498329e0ec65a4a9865068936f413ef1039dd59a2b0265d4d1f938db|498c1a3467a3dda4972b2ac8ed50b165d9d016edbb9dd9351d21b8b5c5de2384) ;;
+                *) die "Expected the stock R5C firewall from the project SD image." ;;
+            esac ;;
+        *) cmp -s /etc/config/firewall /rom/etc/config/firewall || die "Start with a fresh OpenWrt firewall configuration." ;;
+    esac
     [ "$(uci -q get 'firewall.@forwarding[0].src')" = lan ] &&
     [ "$(uci -q get 'firewall.@forwarding[0].dest')" = wan ] &&
     ! uci -q get 'firewall.@forwarding[1]' >/dev/null || die "Expected stock LAN-to-WAN forwarding."
@@ -82,7 +159,6 @@ if ! command -v wg >/dev/null || [ ! -x /lib/netifd/proto/wireguard.sh ]; then
     apk add wireguard-tools
 fi
 __UI__
-mkdir "$stage/delta"
 for pkg in firewall network dhcp; do cp "$backup/$pkg" "$stage/$pkg"; done
 active_name=Installed
 if [ "__MIGRATE__" = yes ]; then
@@ -154,13 +230,23 @@ uci -c "$stage" -t "$stage/delta" commit network
 # Apply on boot so existing direct-WAN conntrack sessions are cleared.
 mkdir "$stage/previous"
 for pkg in firewall network dhcp; do cp "/etc/config/$pkg" "$stage/previous/$pkg"; done
+if [ "$wifi_setup" = 1 ] && [ ! -f "$backup/wireless" ]; then
+    cp /etc/config/wireless "$backup/wireless.new"
+    mv "$backup/wireless.new" "$backup/wireless"
+fi
 for pkg in firewall network dhcp; do put_config "$stage" "$pkg"; done
+if [ "$wifi_setup" = 1 ]; then put_config "$stage" wireless; fi
 if ! fw4 check || ! /etc/init.d/astrill-filter enable || ! python3 /usr/lib/astrill/manage.py remember; then
     for pkg in network dhcp firewall; do put_config "$stage/previous" "$pkg"; done
+    if [ "$wifi_setup" = 1 ]; then put_config "$backup" wireless; fi
     die "Router configuration or filter setup failed. Previous settings were restored."
 fi
 sha256sum /etc/config/firewall /etc/config/network /etc/config/dhcp > "$backup/applied.sha256.new"
 mv "$backup/applied.sha256.new" "$backup/applied.sha256"
+if [ "$wifi_setup" = 1 ]; then
+    touch "$backup/wifi-applied"
+""" + WIFI_INFO + r"""
+fi
 schedule_reboot
 """
 
@@ -170,6 +256,7 @@ for pkg in network dhcp firewall; do
     [ -s "$backup/$pkg" ] || die "Backup incomplete."
 done
 for pkg in network dhcp firewall; do put_config "$backup" "$pkg"; done
+if [ -f "$backup/wireless" ]; then put_config "$backup" wireless; fi
 fw4 check
 rm -f "$backup/applied.sha256"
 # A later install captures the settings in effect at that time.
@@ -200,7 +287,7 @@ ip -4 rule show | awk -v dev="$lan_dev" '$0 ~ ("iif " dev " ") && /lookup 51820/
 [ "$(uci -q get 'firewall.@forwarding[0].dest')" = astrill ] ||
     die "Check the LAN forwarding destination."
 echo "Recent WireGuard handshake, LAN policy route and VPN forwarding configuration verified."
-"""
+""" + WIFI_VERIFY
 
 
 # Each file has its own path in OpenWrt's LuCI / rpcd layout.
@@ -255,7 +342,15 @@ def install_nas():
     encoded = base64.encodebytes(source.read_bytes()).decode("ascii").rstrip()
     return MUTATE + """
 [ -s "$backup/applied.sha256" ] || die "Set up the Astrill gateway before adding NAS support."
-[ ! -x /etc/init.d/samba4 ] || die "An existing Samba installation already manages SMB. Use its share settings."
+if [ -x /etc/init.d/samba4 ]; then
+    case "$board" in
+        *,nanopi-r5c)
+            if /etc/init.d/samba4 enabled || /etc/init.d/samba4 running; then
+                die "Stop and disable the bundled samba4 service under System > Startup before enrolling private shares."
+            fi ;;
+        *) die "An existing Samba installation already manages SMB. Use its share settings." ;;
+    esac
+fi
 [ ! -f /etc/hotplug.d/mount/60-ksmbd ] || die "Disable automatic guest drive sharing before adding private shares."
 apk update
 apk add block-mount blkid kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-fs-exfat kmod-nls-utf8 python3 shadow-useradd ksmbd-server luci-app-ksmbd
@@ -311,8 +406,12 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--router", type=ipaddress.IPv4Address, default="192.168.77.1", help="LAN IP (default 192.168.77.1)")
     modes = cli.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--download-firmware", choices=IMAGES, help="download and verify the microSD image for this board")
+    cli.add_argument("--directory", type=Path, help="existing destination folder for --download-firmware (default: here)")
     modes.add_argument("--profile", type=Path, help="install or refresh from a local Astrill WireGuard export")
     modes.add_argument("--check", type=Path, help="validate a local profile without contacting a router")
+    modes.add_argument("--wifi-info", action="store_true", help="show the managed Wi-Fi name and password over SSH")
+    cli.add_argument("--wired-only", action="store_true", help="skip Wi-Fi setup with --profile on R5C")
     modes.add_argument("--status", action="store_true", help="show tunnel, route and forwarding status")
     modes.add_argument("--verify", action="store_true", help="verify recent handshake, routing and forwarding configuration")
     modes.add_argument("--upgrade", action="store_true", help="upgrade an installed gateway and reboot, keeping the current profile")
@@ -337,6 +436,17 @@ def main():
         cli.error("Use --output with --recover-backup.")
     if args.recover_backup and not re.fullmatch("[a-f0-9]{8,64}", args.recover_backup):
         cli.error("Choose a hexadecimal snapshot ID from --list-backups.")
+    if args.wired_only and not args.profile:
+        cli.error("Use --wired-only with --profile.")
+    if args.directory is not None and not args.download_firmware:
+        cli.error("Use --directory with --download-firmware.")
+    if args.download_firmware:
+        try:
+            image = download(args.download_firmware, args.directory or Path.cwd())
+        except (OSError, ValueError) as error:
+            cli.exit(1, f"Firmware download failed: {error}\n")
+        print(f"Verified microSD image: {image.resolve()}")
+        return 0
     if args.wizard:
         try:
             from setup_wizard import launch
@@ -351,10 +461,13 @@ def main():
         if args.check:
             print(f"Profile passed local checks. LAN DNS via VPN: {dns}")
             return 0
-        program = MUTATE + INSTALL.replace("__MIGRATE__", "no").replace("__PROFILE__", options).replace("__DNS__", dns)
+        program = MUTATE + ("auto_wifi=no\n" if args.wired_only else "auto_wifi=yes\n") + INSTALL.replace("__MIGRATE__", "no").replace("__PROFILE__", options).replace("__DNS__", dns)
+    elif args.wifi_info:
+        program = WIFI_INFO
     elif args.upgrade:
         program = MUTATE + """
 [ -s "$backup/applied.sha256" ] || die "Install an Astrill profile first."
+auto_wifi=no
 """ + INSTALL.replace("__MIGRATE__", "yes").replace("__PROFILE__", "")
     elif args.save_favorite:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", args.name):

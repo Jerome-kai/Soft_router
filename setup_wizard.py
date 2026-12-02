@@ -16,7 +16,10 @@ class Wizard:
         self.root = root
         self.installer = Path(__file__).with_name("install-astrill.py")
         self.router = tk.StringVar(value=router)
+        self.board = tk.StringVar(value="r5c")
         self.profile = tk.StringVar()
+        self.wifi = tk.BooleanVar(value=True)
+        self.wifi_details = ""
         self.result = queue.Queue()
         self.busy = False
         root.title("Astrill VPN · Gateway setup")
@@ -48,7 +51,11 @@ class Wizard:
 
     def inputs(self):
         self.clear("Connect your gateway")
-        self.note("Start with OpenWrt on the NanoPi and a root password set. Connect this computer to its LAN port and your existing router to its WAN port.")
+        self.note("Download a microSD image or continue below if your router is already set up.")
+        row = ttk.Frame(self.page)
+        row.pack(anchor="w")
+        ttk.Combobox(row, state="readonly", width=6, values=("r5c", "r4s"), textvariable=self.board).pack(side="left")
+        ttk.Button(row, text="Download verified SD image", command=self.firmware).pack(side="left", padx=8)
         self.button("Open hardware and first-boot guide", lambda: webbrowser.open(self.installer.with_name("README.md").as_uri()))
         ttk.Label(self.page, text="Router LAN address").pack(anchor="w", pady=(12, 2))
         ttk.Entry(self.page, textvariable=self.router, width=24).pack(anchor="w")
@@ -57,7 +64,21 @@ class Wizard:
         row.pack(fill="x")
         ttk.Entry(row, textvariable=self.profile).pack(side="left", fill="x", expand=True)
         ttk.Button(row, text="Browse…", command=self.browse).pack(side="left", padx=(8, 0))
+        ttk.Checkbutton(self.page, text="Set up Wi-Fi automatically on an R5C", variable=self.wifi).pack(anchor="w", pady=8)
         self.button("Check profile", self.check)
+
+    def firmware(self):
+        directory = filedialog.askdirectory(title="Save the firmware image")
+        if directory:
+            self.run(["--download-firmware", self.board.get(), "--directory", directory],
+                     "Downloading and verifying firmware", self.firmware_ready, self.inputs)
+
+    def firmware_ready(self, result):
+        self.clear("Firmware ready")
+        self.note(result.strip())
+        self.note("Write the image to a blank microSD with an image writer. Insert it into the powered-off NanoPi. Follow the first-boot guide to set the root password and LAN address over Ethernet.")
+        self.button("Open first-boot guide", lambda: webbrowser.open(self.installer.with_name("README.md").as_uri()))
+        self.button("Continue to router setup", self.inputs)
 
     def browse(self):
         path = filedialog.askopenfilename(title="Choose your Astrill export", filetypes=[("WireGuard profile", "*.conf"), ("All files", "*")])
@@ -81,11 +102,15 @@ class Wizard:
         self.note("Install saves the current router configuration, installs the Astrill dashboard and ad filter, changes LAN routing and reboots the gateway. Connected clients will briefly disconnect.")
         self.note("Keep the terminal open. OpenSSH may ask you to confirm the router identity or enter its root password there.")
         self.button("Install and reboot router", lambda: self.run(
-            ["--profile", self.profile.get()], "Installing on the gateway", self.verify_page, self.inputs))
+            ["--profile", self.profile.get(), *([] if self.wifi.get() else ["--wired-only"])], "Installing on the gateway", self.verify_page, self.inputs))
         self.button("Back", self.inputs)
 
     def verify_page(self, result=None):
         self.clear("Verify the gateway")
+        if result:
+            self.wifi_details = "\n".join(line for line in result.splitlines() if line.startswith(("Wi-Fi name: ", "Wi-Fi password: ")))
+        if self.wifi_details:
+            self.note(self.wifi_details)
         self.note("Wait for the router to restart, then reconnect this computer by Ethernet and renew its DHCP lease. Open a website to generate tunnel traffic.")
         self.note("The check reads the handshake age, LAN routing table and forwarding settings. SSH may prompt again in the terminal.")
         self.button("Verify connection", lambda: self.run(
@@ -104,7 +129,10 @@ class Wizard:
             return
         self.busy = True
         self.clear(title)
-        self.note("Check the terminal for any SSH prompts. Keep the gateway powered on.")
+        if "--download-firmware" in args:
+            self.note("Keep this window open while the image downloads. Its SHA-256 will be checked before the file is saved.")
+        else:
+            self.note("Check the terminal for any SSH prompts. Keep the gateway powered on.")
         bar = ttk.Progressbar(self.page, mode="indeterminate")
         bar.pack(fill="x")
         bar.start()
