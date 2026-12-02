@@ -121,6 +121,55 @@ In LuCI, open **Services → Network Shares** for SMB settings and **System → 
 
 Before unplugging a disk, finish transfers, disconnect its SMB clients and unmount the volume under **System → Mount Points**. If unmount reports the disk is busy, close open files and try again. With the drive absent its shared folder is unavailable. Reconnect the drive and confirm its UUID is mounted. A missing disk does not stop the VPN or the other share. NAS mounts and SMB settings are managed separately from the VPN's `--restore`. [OpenWrt SMB service](https://github.com/openwrt/packages/tree/openwrt-25.12/net/ksmbd-tools) · [OpenWrt LuCI Network Shares](https://github.com/openwrt/luci/tree/openwrt-25.12/applications/luci-app-ksmbd)
 
+## Nightly backups and missed-backup alerts
+
+Once **Drive1** and **Drive2** are enrolled on two different physical disks, enable backups from a computer on the router LAN. The installer adds restic, records the disks' UUIDs, and schedules the job using the router's local time. Check **System → System** in LuCI for the timezone. The first copy runs at the next half-hour check. Subsequent nightly copies are due at **02:00**. A failed or missed copy retries every 30 minutes while the router is on.
+
+```sh
+python3 install-astrill.py --enable-backups
+```
+
+The job copies the contents of Drive1's shared `AstrillShare` folder, including `Photos` and `LaptopBackups` if present. Put laptop and photo upload jobs earlier in the evening so their files are closed before backup starts. Each completed snapshot records the versions present during that run. Restic encrypts and deduplicates them in `.astrill-nightly` at the root of Drive2, outside the writable SMB share. Old snapshots survive a source deletion. This build retains all versions. If Drive2 fills up, the next copy fails and the previous versions stay available.
+
+**Save your recovery key somewhere private outside the router.** The repository password is generated on the NanoPi. In a private folder on your computer, use the following command to retrieve it over SSH. Store the key in a password manager or encrypted backup. You'll need it to recover directly from Drive2 if the microSD fails.
+
+```sh
+scp -O root@192.168.77.1:/etc/astrill-nas-backup/restic.password astrill-restic-recovery.key
+```
+
+Open **Services → NAS backups** for the last successful copy and the most recent error. A failed run shows an alert immediately. An uncompleted nightly run shows **overdue** one hour after its scheduled time. Alerts are local to LuCI and the router system log. Reconnect the enrolled disks and check their free space if a run fails.
+
+**Try a restore.** Put a small file in Drive1, run the first two commands below, then use the listed snapshot ID in the third. Extract the downloaded tar into a new folder on your computer and open the test file. Recovery works with Drive2 connected even when Drive1 is missing. The download command requires a new output filename.
+
+```sh
+python3 install-astrill.py --backup-now
+python3 install-astrill.py --list-backups
+python3 install-astrill.py --recover-backup SNAPSHOT_ID --output recovered.tar
+```
+
+To pause the schedule, run `python3 install-astrill.py --disable-backups`. Re-enable it with `--enable-backups`. For recovery without the router, mount Drive2 on a computer that supports its filesystem and run `restic -r /path/to/Drive2/.astrill-nightly --password-file astrill-restic-recovery.key snapshots --tag nightly`, then use `restore SNAPSHOT_ID --target /path/to/recovered` in place of `snapshots --tag nightly`. [Restic restore guide](https://restic.readthedocs.io/en/stable/050_restore.html)
+
+## Reach your files from away
+
+Enroll at least one NAS drive first. On a computer connected to the router LAN, run the following installer. Follow the Tailscale login URL printed in the terminal and approve the NanoPi in your own private Tailscale network. Use a personal tailnet or set its access policy to the users who should reach this NAS. The package installs alongside Astrill. Check available space under **System → Software** if the package feed reports insufficient storage.
+
+```sh
+python3 install-astrill.py --install-remote-access
+```
+
+Install Tailscale on the phone or laptop you will take away and sign in to that same tailnet. On a phone, turn off home Wi-Fi for the first test and connect using mobile data. On a laptop, use another network. Use the private IPv4 address printed by the installer in place of `TAILSCALE_IP` below.
+
+| Device | Where to connect |
+|---|---|
+| Windows | In File Explorer, enter `\\TAILSCALE_IP\Drive1`. |
+| macOS | In Finder → Go → Connect to Server, enter `smb://TAILSCALE_IP/Drive1`. |
+| iPhone or iPad | In Files → Browse → … → Connect to Server, enter `smb://TAILSCALE_IP` and select the share. |
+| Android | In an SMB-capable file manager, add `TAILSCALE_IP` as the server and choose Drive1 or Drive2. |
+
+Use **astrillnas** and its SMB password. Open a small file to verify the connection. TCP port 445 is accepted on the Tailscale interface, other inbound services are dropped, and forwarding between the tailnet and the LAN is blocked. Your upstream router needs no public SMB port forward. This setup uses Tailscale for reaching your files and Astrill for the LAN's internet traffic. A client with its own VPN may need to switch its active VPN to Tailscale to connect.
+
+Run `python3 install-astrill.py --disable-remote-access` from the LAN to disconnect the managed endpoint and return SMB to its LAN binding. If a client device is lost, remove that device in your Tailscale admin console. Backups and remote access have independent switches and remain managed separately from VPN profile restore. [Tailscale client downloads](https://tailscale.com/download) · [Tailnet access controls](https://tailscale.com/kb/1018/acls)
+
 ## Change server or recover
 
 Use **Server favorites** for routine changes. To replace the **Installed** profile, generate another full-tunnel IPv4 profile and rerun the install command with its path. A refresh uses the saved baseline and checks whether the network, DHCP or firewall settings have changed since the previous install. To diagnose a missing handshake, check the WAN address, router time, and whether the same profile works from your ISP. Disconnect the other test client before retrying. If the router has internet but package installation fails, verify its clock and package-feed reachability.

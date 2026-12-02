@@ -270,6 +270,43 @@ echo "NAS tools installed. Opening drive setup."
 """.replace("__NAS_HELPER__", encoded)
 
 
+def nas_addon(files):
+    base = Path(__file__).resolve().parent / "nas"
+    steps = [MUTATE, """
+[ -f /usr/lib/astrill-nas/setup.py ] || die "Run --install-nas and enroll your drives first."
+"""]
+    for source, target in files.items():
+        payload = base64.encodebytes((base / source).read_bytes()).decode("ascii")
+        mode = "755" if "/rpcd/" in target and not target.endswith(".json") else "644"
+        steps.append(f"""(
+umask 022
+mkdir -p '{target.rsplit('/', 1)[0]}'
+base64 -d > '{target}.new' <<'ASSET'
+{payload}ASSET
+chmod {mode} '{target}.new'
+mv -f '{target}.new' '{target}'
+)
+""")
+    return "".join(steps)
+
+
+def enable_backups():
+    return nas_addon({
+        "backup.py": "/usr/lib/astrill-nas/backup.py",
+        "backup-rpc": "/usr/libexec/rpcd/astrill.backups",
+        "backup-acl.json": "/usr/share/rpcd/acl.d/astrill-backups.json",
+        "backup-menu.json": "/usr/share/luci/menu.d/astrill-backups.json",
+        "backups.js": "/www/luci-static/resources/view/astrill/backups.js",
+    }) + """
+if ! command -v restic >/dev/null; then apk update; apk add restic; fi
+python3 /usr/lib/astrill-nas/backup.py enable
+rm -f /tmp/luci-indexcache*
+/etc/init.d/rpcd restart
+echo "Backups enabled. The first copy runs on the next half-hour. Sign into LuCI > Services > NAS backups."
+echo "Keep a private recovery copy of /etc/astrill-nas-backup/restic.password. See the restore guide."
+"""
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--router", type=ipaddress.IPv4Address, default="192.168.77.1", help="LAN IP (default 192.168.77.1)")
@@ -282,12 +319,24 @@ def main():
     modes.add_argument("--save-favorite", type=Path, help="save an Astrill export on the gateway over SSH")
     cli.add_argument("--name", help="favorite name for --save-favorite")
     modes.add_argument("--install-nas", action="store_true", help="add optional LAN file sharing and enroll up to two USB drives")
+    modes.add_argument("--enable-backups", action="store_true", help="configure nightly Drive1 snapshots on Drive2")
+    modes.add_argument("--disable-backups", action="store_true", help="pause the backup schedule and retain snapshots")
+    modes.add_argument("--backup-now", action="store_true", help="take a Drive1 snapshot now")
+    modes.add_argument("--list-backups", action="store_true", help="list completed snapshots on Drive2")
+    modes.add_argument("--recover-backup", metavar="SNAPSHOT_ID", help="download a snapshot to a new local tar file")
+    cli.add_argument("--output", type=Path, help="new tar file for --recover-backup")
+    modes.add_argument("--install-remote-access", action="store_true", help="enable private Tailscale access to SMB")
+    modes.add_argument("--disable-remote-access", action="store_true", help="disconnect the managed Tailscale NAS endpoint")
     modes.add_argument("--install-ui", action="store_true", help="add the LuCI dashboard to an existing Astrill gateway")
     modes.add_argument("--wizard", action="store_true", help="open the graphical installation wizard")
     modes.add_argument("--restore", action="store_true", help="restore pre-install network, firewall and DHCP settings and reboot")
     args = cli.parse_args()
     if (args.name is not None) != bool(args.save_favorite):
         cli.error("Use --name with --save-favorite.")
+    if bool(args.output) != bool(args.recover_backup):
+        cli.error("Use --output with --recover-backup.")
+    if args.recover_backup and not re.fullmatch("[a-f0-9]{8,64}", args.recover_backup):
+        cli.error("Choose a hexadecimal snapshot ID from --list-backups.")
     if args.wizard:
         try:
             from setup_wizard import launch
@@ -326,6 +375,22 @@ __PAYLOAD__
 echo "$result"
 [ "$(echo "$result" | jsonfilter -e '@.ok')" = true ]
 """.replace("__PAYLOAD__", payload)
+    elif args.enable_backups or args.install_remote_access:
+        try:
+            if args.enable_backups:
+                program = enable_backups()
+            else:
+                program = nas_addon({"remote.py": "/usr/lib/astrill-nas/remote.py"}) + """
+python3 /usr/lib/astrill-nas/remote.py enable
+"""
+        except OSError:
+            cli.exit(2, "Extract the complete project including the nas folder.\n")
+    elif args.disable_remote_access:
+        program = MUTATE + "python3 /usr/lib/astrill-nas/remote.py disable\n"
+    elif args.disable_backups or args.backup_now or args.list_backups or args.recover_backup:
+        operation = ("disable" if args.disable_backups else "run" if args.backup_now else
+                     "snapshots" if args.list_backups else "export " + args.recover_backup)
+        program = "python3 /usr/lib/astrill-nas/backup.py " + operation + "\n"
     elif args.install_nas:
         try:
             program = install_nas()
@@ -354,10 +419,26 @@ echo "Sign in to LuCI and open Services > Astrill VPN."
     try:
         ssh = ["ssh", "-o", "ConnectTimeout=10"]
         target = f"root@{args.router}"
-        result = subprocess.run([*ssh, "-T", target, "sh -s"], input=COMMON + program, text=True)
+        command = [*ssh, "-T", target, "sh -s"]
+        if args.recover_backup:
+            try:
+                dest = args.output.open("xb")
+            except OSError as err:
+                cli.exit(2, f"Cannot create a new local file: {err}\n")
+            try:
+                with dest:
+                    subprocess.run(command, input=(COMMON + program).encode(), stdout=dest, check=True)
+            except BaseException:
+                args.output.unlink(missing_ok=True)
+                raise
+            print(f"Recovered snapshot in {args.output}")
+            return 0
+        result = subprocess.run(command, input=COMMON + program, text=True)
         if args.install_nas and result.returncode == 0:
             return subprocess.run([*ssh, "-t", target, "python3 /usr/lib/astrill-nas/setup.py"]).returncode
         return result.returncode
+    except subprocess.CalledProcessError as err:
+        return err.returncode
     except FileNotFoundError:
         cli.exit(2, "Install the OpenSSH client on this computer first.\n")
 

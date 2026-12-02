@@ -1,0 +1,1 @@
+{"astrill-backups":{"description":"View the last local NAS backup","read":{"ubus":{"astrill.backups":["status"]}}}}
