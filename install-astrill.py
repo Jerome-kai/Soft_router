@@ -250,6 +250,26 @@ fi
     return "\n".join(commands)
 
 
+def install_nas():
+    source = Path(__file__).resolve().parent / "nas" / "setup.py"
+    encoded = base64.encodebytes(source.read_bytes()).decode("ascii").rstrip()
+    return MUTATE + """
+[ -s "$backup/applied.sha256" ] || die "Set up the Astrill gateway before adding NAS support."
+[ ! -x /etc/init.d/samba4 ] || die "An existing Samba installation already manages SMB. Use its share settings."
+[ ! -f /etc/hotplug.d/mount/60-ksmbd ] || die "Disable automatic guest drive sharing before adding private shares."
+apk update
+apk add block-mount blkid kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-fs-exfat kmod-nls-utf8 python3 shadow-useradd ksmbd-server luci-app-ksmbd
+mkdir -p /usr/lib/astrill-nas /var/lock
+base64 -d > /usr/lib/astrill-nas/setup.py.new <<'NAS_HELPER'
+__NAS_HELPER__
+NAS_HELPER
+mv -f /usr/lib/astrill-nas/setup.py.new /usr/lib/astrill-nas/setup.py
+[ -e /etc/config/fstab ] || touch /etc/config/fstab
+rm -f /tmp/luci-indexcache*
+echo "NAS tools installed. Opening drive setup."
+""".replace("__NAS_HELPER__", encoded)
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--router", type=ipaddress.IPv4Address, default="192.168.77.1", help="LAN IP (default 192.168.77.1)")
@@ -261,6 +281,7 @@ def main():
     modes.add_argument("--upgrade", action="store_true", help="upgrade an installed gateway and reboot, keeping the current profile")
     modes.add_argument("--save-favorite", type=Path, help="save an Astrill export on the gateway over SSH")
     cli.add_argument("--name", help="favorite name for --save-favorite")
+    modes.add_argument("--install-nas", action="store_true", help="add optional LAN file sharing and enroll up to two USB drives")
     modes.add_argument("--install-ui", action="store_true", help="add the LuCI dashboard to an existing Astrill gateway")
     modes.add_argument("--wizard", action="store_true", help="open the graphical installation wizard")
     modes.add_argument("--restore", action="store_true", help="restore pre-install network, firewall and DHCP settings and reboot")
@@ -305,6 +326,11 @@ __PAYLOAD__
 echo "$result"
 [ "$(echo "$result" | jsonfilter -e '@.ok')" = true ]
 """.replace("__PAYLOAD__", payload)
+    elif args.install_nas:
+        try:
+            program = install_nas()
+        except OSError:
+            cli.exit(2, "Download the complete project including the nas folder.\n")
     elif args.install_ui:
         program = MUTATE + """
 [ "$(uci -q get network.astrill.proto)" = wireguard ] || die "Install the Astrill profile first."
@@ -326,7 +352,12 @@ echo "Sign in to LuCI and open Services > Astrill VPN."
         except OSError:
             cli.exit(2, "Missing router files. Download the full project including the luci and gateway folders.\n")
     try:
-        return subprocess.run(["ssh", "-o", "ConnectTimeout=10", "-T", f"root@{args.router}", "sh -s"], input=COMMON + program, text=True).returncode
+        ssh = ["ssh", "-o", "ConnectTimeout=10"]
+        target = f"root@{args.router}"
+        result = subprocess.run([*ssh, "-T", target, "sh -s"], input=COMMON + program, text=True)
+        if args.install_nas and result.returncode == 0:
+            return subprocess.run([*ssh, "-t", target, "python3 /usr/lib/astrill-nas/setup.py"]).returncode
+        return result.returncode
     except FileNotFoundError:
         cli.exit(2, "Install the OpenSSH client on this computer first.\n")
 

@@ -16,10 +16,19 @@ Build a wired OpenWrt gateway for the devices you want on Astrill. Plug its WAN 
 
 You also need a computer with Ethernet, a microSD reader, Python 3.8+ and the OpenSSH client for setup. Reuse existing accessories or budget about $5–12 for a reader and $10–20 for a USB Ethernet adapter. For Wi-Fi, reuse a separate access point or a spare router with AP mode. For more wired ports, add a gigabit switch and cables. Your current Astrill subscription covers the profile. [Board, power specification, case and card options](https://www.friendlyelec.com/index.php?route=product/product&product_id=284)
 
+### Optional two-drive NAS hardware
+
+| Qty | Part | Buying notes |
+|---:|---|---|
+| 1 | Powered USB 3 dual-bay SATA enclosure or dock | Choose a model that presents each disk separately. The Sabrent EC-HD2B includes its power adapter and cable and was listed at US$46.95 before tax. Use normal USB mode for file sharing. |
+| 1–2 | 2.5-inch or 3.5-inch SATA hard drives or SSDs | Reuse drives with existing ext4 or exFAT data volumes. Match the enclosure to your drive type. Drive prices depend on capacity. |
+
+The R4S has two USB-A 3.0 data ports and uses a separate USB-C power input. A powered dual-bay enclosure uses one USB-A port for both disks. Two independently powered USB enclosures can use one port each. The build exposes two independent shares. Keep another copy of files you want backed up. [FriendlyElec R4S specifications](https://wiki.friendlyelec.com/wiki/index.php/NanoPi_R4S) · [Sabrent dock specifications and price](https://sabrent.com/products/ec-hd2b)
+
 ## Prepare the gateway
 
 1. In the Astrill member area, open **VPN Services → WireGuard configurations**. Download the tested server profile to a private directory on your computer. Keep the file out of Git. It contains your VPN private key. [Astrill instructions](https://astrill.com/wiki/Astrill_Setup_Manual:How_to_setup_WireGuard_on_Linux)
-2. Download the standard **OpenWrt 25.12.6 R4S squashfs image**. The filename ends in `friendlyarm_nanopi-r4s-squashfs-sysupgrade.img.gz`. Compare the compressed file's SHA-256 with the release listing. For this exact file it is `16f938d365e267b08e82694000abb346f046f9a43257eac2fb0298126fdfd70e`. Write the image to a **blank microSD** using an image writer such as balenaEtcher. Confirm the selected card because flashing erases it. Insert it into the powered-off R4S. [OpenWrt image and checksum](https://downloads.openwrt.org/releases/25.12.6/targets/rockchip/armv8/) · [OpenWrt R4S installation guide](https://openwrt.org/toh/friendlyarm/nanopi_r4s_v1)
+2. Download the standard **OpenWrt 25.12.6 R4S squashfs image**. The filename ends in `friendlyarm_nanopi-r4s-squashfs-sysupgrade.img.gz`. Compare the compressed file's SHA-256 with the release listing. For this exact file it is `16f938d365e267b08e82694000abb346f046f9a43257eac2fb0298126fdfd70e`. Write the image to a **blank microSD** using an image writer such as balenaEtcher. Confirm the selected card because flashing erases it. Insert it into the powered-off R4S. [Download the R4S microSD image](https://downloads.openwrt.org/releases/25.12.6/targets/rockchip/armv8/openwrt-25.12.6-rockchip-armv8-friendlyarm_nanopi-r4s-squashfs-sysupgrade.img.gz) · [Release checksums](https://downloads.openwrt.org/releases/25.12.6/targets/rockchip/armv8/) · [OpenWrt R4S installation guide](https://openwrt.org/toh/friendlyarm/nanopi_r4s_v1)
 3. Leave WAN unplugged. Connect only the setup computer to the port marked **LAN**, disable its Wi-Fi temporarily, and power up the R4S. Open `http://192.168.1.1` over that direct cable. Set the root password in LuCI. Under **Network → Interfaces → LAN → Edit**, set the IPv4 address to **192.168.77.1**, netmask **255.255.255.0**. Save and apply. Renew the computer's DHCP lease, reopen LuCI at the new address and confirm the change if prompted. If your upstream LAN already uses this subnet, choose a different unused /24 and pass its router address with `--router` in every command below.
 4. Connect **existing router LAN → R4S WAN**. Keep the setup computer on **R4S LAN**. The existing router must offer DHCP on its LAN. Check the R4S WAN status in LuCI for an address and default gateway. During this initial setup, the stock OpenWrt LAN can use the ISP directly. Wait until verification is complete to connect household devices.
 
@@ -96,6 +105,21 @@ ssh root@192.168.77.1 ifup astrill
 ```
 
 For wireless devices, connect the R4S LAN to a separate access point in bridge/AP mode using the AP manufacturer's uplink port. Disable DHCP on that AP and use a distinct SSID, such as `Home-Astrill`. Connect one phone, disable cellular for the test, and repeat the IP check before connecting the rest.
+
+## Add one or two USB drives for local file sharing
+
+1. With the VPN gateway already installed, connect the powered enclosure to a USB-A port. From your computer, run the installer below in a terminal. It adds OpenWrt's USB, filesystem and SMB packages and opens an interactive SSH session. You can install support now and rerun the command when your drives arrive.
+2. Match the listed size, filesystem and UUID to your disk. Select a volume, choose **Drive1** or **Drive2**, and confirm. On first use, set a dedicated password for **astrillnas**. Repeat for a second volume or press Enter to finish. Reusing the same slot and UUID after an interrupted setup is supported.
+3. The tool mounts each volume by UUID and shares only its **AstrillShare** folder. It creates that folder on the mounted disk. Existing files outside the folder stay private. Setup performs no partitioning, formatting, RAID assembly or recursive permission changes. Supported filesystems are ext4 and exFAT; keep other filesystems intact and use a supported volume for this setup.
+4. On a device connected to the NanoPi LAN or its downstream Wi-Fi, open `\\192.168.77.1\Drive1` in Windows File Explorer or `smb://192.168.77.1/Drive1` in macOS Finder → Go → Connect to Server. Sign in as **astrillnas**. Use **Drive2** for the second disk. Create a small test file, disconnect and reconnect, and open it to confirm read/write access.
+
+```sh
+python3 install-astrill.py --router 192.168.77.1 --install-nas
+```
+
+In LuCI, open **Services → Network Shares** for SMB settings and **System → Mount Points** for disk mounts and space usage. SMB uses the LAN and works while the VPN is stopped. The dedicated account has write access to the shared folders. Guest access is off. You can switch a share to **Read-only** in Network Shares. For a password change, run `ssh -t root@192.168.77.1 ksmbd.adduser -u astrillnas` from your computer.
+
+Before unplugging a disk, finish transfers, disconnect its SMB clients and unmount the volume under **System → Mount Points**. If unmount reports the disk is busy, close open files and try again. With the drive absent its shared folder is unavailable. Reconnect the drive and confirm its UUID is mounted. A missing disk does not stop the VPN or the other share. NAS mounts and SMB settings are managed separately from the VPN's `--restore`. [OpenWrt SMB service](https://github.com/openwrt/packages/tree/openwrt-25.12/net/ksmbd-tools) · [OpenWrt LuCI Network Shares](https://github.com/openwrt/luci/tree/openwrt-25.12/applications/luci-app-ksmbd)
 
 ## Change server or recover
 
