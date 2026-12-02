@@ -23,7 +23,27 @@ You also need a computer with Ethernet, a microSD reader, Python 3.8+ and the Op
 3. Leave WAN unplugged. Connect only the setup computer to the port marked **LAN**, disable its Wi-Fi temporarily, and power up the R4S. Open `http://192.168.1.1` over that direct cable. Set the root password in LuCI. Under **Network → Interfaces → LAN → Edit**, set the IPv4 address to **192.168.77.1**, netmask **255.255.255.0**. Save and apply. Renew the computer's DHCP lease, reopen LuCI at the new address and confirm the change if prompted. If your upstream LAN already uses this subnet, choose a different unused /24 and pass its router address with `--router` in every command below.
 4. Connect **existing router LAN → R4S WAN**. Keep the setup computer on **R4S LAN**. The existing router must offer DHCP on its LAN. Check the R4S WAN status in LuCI for an address and default gateway. During this initial setup, the stock OpenWrt LAN can use the ISP directly. Wait until verification is complete to connect household devices.
 
-## Install
+## Install with the desktop wizard
+
+Download and extract the complete project. Keep the installer, `setup_wizard.py` and the `luci` folder together. After the [first-boot steps](#prepare-the-gateway), open a desktop terminal in the project folder and run the following command. On Windows you can use `py -3` instead.
+
+```sh
+python3 install-astrill.py --wizard
+```
+
+The wizard uses Python's Tk GUI. Select your local Astrill profile and enter the router's LAN address. Review the destination, then choose **Install and reboot router**. Keep the launching terminal visible for OpenSSH's host-key and password prompts. After reconnecting, choose **Verify connection** to check the WireGuard handshake, policy rule, VPN route and forwarding configuration. The final screen links to the router dashboard and a client IP check. Continue with the client checks below to test real traffic and the kill switch.
+
+## Router dashboard
+
+Sign in to OpenWrt's LuCI web interface from the LAN and open **Services → Astrill VPN**. It refreshes every five seconds and displays the server, client DNS, handshake age and traffic counters. **Stop tunnel** and **Start tunnel** control its current state. The configured tunnel starts again at boot. Stopping it interrupts client internet access. The page remains reachable from the LAN.
+
+New installs include the dashboard. To add it to an earlier installation, extract the updated project and run the following command from your computer. This adds the dashboard files and restarts the router's RPC service. Sign in again afterward.
+
+```sh
+python3 install-astrill.py --router 192.168.77.1 --install-ui
+```
+
+## Install from the command line
 
 In a terminal in the installer directory, substitute the actual path to the exported profile. On Windows, use `py -3` in place of `python3` if needed.
 

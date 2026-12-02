@@ -1,0 +1,25 @@
+#!/bin/sh
+case "$1" in
+    list) echo '{"status":{}}'; exit 0 ;;
+    call) [ "$2" = status ] || exit 1 ;;
+    *) exit 1 ;;
+esac
+. /usr/share/libubox/jshn.sh
+json_init
+json_add_string server "$(uci -q get network.astrill_peer.endpoint_host)"
+json_add_string dns "$(uci -q get dhcp.lan.dhcp_option | sed 's/^6,//;s/,/, /g')"
+# Explicit WG fields exclude private and preshared keys. One peer per profile.
+if handshakes=$(wg show astrill latest-handshakes 2>/dev/null); then
+    json_add_boolean running 1
+    epoch=$(printf '%s\n' "$handshakes" | awk 'NR==1 {print $2}')
+    if [ "${epoch:-0}" -gt 0 ]; then
+        json_add_int age "$(( $(date +%s) - epoch ))"
+    fi
+    counters=$(wg show astrill transfer 2>/dev/null | awk 'NR==1 {print $2, $3}')
+    set -- $counters
+    json_add_string received "${1:-0}"
+    json_add_string sent "${2:-0}"
+else
+    json_add_boolean running 0
+fi
+json_dump

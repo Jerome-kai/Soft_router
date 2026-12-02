@@ -148,6 +148,7 @@ if ! command -v wg >/dev/null || [ ! -x /lib/netifd/proto/wireguard.sh ]; then
     apk update
     apk add wireguard-tools
 fi
+__UI__
 mkdir "$stage/delta"
 for pkg in firewall network dhcp; do cp "$backup/$pkg" "$stage/$pkg"; done
 # Use private staged copies. No key appears on the SSH command line or in the log.
@@ -227,6 +228,52 @@ uci get 'firewall.@forwarding[0].dest'
 """
 
 
+VERIFY = r"""
+epoch=$(wg show astrill latest-handshakes | awk 'NR == 1 {print $2}')
+age=$(( $(date +%s) - ${epoch:-0} ))
+[ "${epoch:-0}" -gt 0 ] && [ "$age" -ge 0 ] && [ "$age" -le 180 ] ||
+    die "No recent handshake. Check WAN, generate traffic from the LAN and retry."
+ip -4 route show table 51820 | grep -Eq '^default .*dev astrill( |$)' ||
+    die "The client VPN route is missing."
+lan_dev=$(ubus call network.interface.lan status | jsonfilter -e '@.l3_device')
+ip -4 rule show | awk -v dev="$lan_dev" '$0 ~ ("iif " dev " ") && /lookup 51820/ { found=1 } END { exit !found }' ||
+    die "The LAN policy routing rule is missing."
+[ "$(uci -q get 'firewall.@forwarding[0].dest')" = astrill ] ||
+    die "Check the LAN forwarding destination."
+echo "Recent WireGuard handshake, LAN policy route and VPN forwarding configuration verified."
+"""
+
+
+# Each file has its own path in OpenWrt's LuCI / rpcd layout.
+UI_FILES = {
+    "acl.json": "/usr/share/rpcd/acl.d/luci-app-astrill.json",
+    "astrill.gateway": "/usr/libexec/rpcd/astrill.gateway",
+    "dashboard.js": "/www/luci-static/resources/view/astrill/dashboard.js",
+    "menu.json": "/usr/share/luci/menu.d/luci-app-astrill.json",
+}
+
+
+def install_ui():
+    assets = Path(__file__).resolve().parent / "luci"
+    commands = ["""
+if ! [ -f /www/cgi-bin/luci ] || ! [ -x /etc/init.d/rpcd ]; then
+    apk update
+    apk add luci
+fi
+("""]
+    commands.append("umask 022")
+    for source, target in UI_FILES.items():
+        data = base64.b64encode((assets / source).read_bytes()).decode("ascii")
+        mode = "755" if source == "astrill.gateway" else "644"
+        commands.extend([
+            f"mkdir -p '{target.rsplit('/', 1)[0]}'",
+            f"base64 -d > '{target}.new' <<'ASSET'\n{data}\nASSET",
+            f"chmod {mode} '{target}.new' && mv -f '{target}.new' '{target}'",
+        ])
+    commands.append(")\nrm -f /tmp/luci-indexcache*\n")
+    return "\n".join(commands)
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--router", type=ipaddress.IPv4Address, default="192.168.77.1", help="LAN IP (default 192.168.77.1)")
@@ -234,8 +281,17 @@ def main():
     modes.add_argument("--profile", type=Path, help="install or refresh from a local Astrill WireGuard export")
     modes.add_argument("--check", type=Path, help="validate a local profile without contacting a router")
     modes.add_argument("--status", action="store_true", help="show tunnel, route and forwarding status")
+    modes.add_argument("--verify", action="store_true", help="verify recent handshake, routing and forwarding configuration")
+    modes.add_argument("--install-ui", action="store_true", help="add the LuCI dashboard to an existing Astrill gateway")
+    modes.add_argument("--wizard", action="store_true", help="open the graphical installation wizard")
     modes.add_argument("--restore", action="store_true", help="restore pre-install network, firewall and DHCP settings and reboot")
     args = cli.parse_args()
+    if args.wizard:
+        try:
+            from setup_wizard import launch
+            return launch(str(args.router))
+        except ImportError:
+            cli.exit(2, "The wizard needs Python with Tk and setup_wizard.py beside the installer.\n")
     if args.profile or args.check:
         try:
             options, dns = read_profile(args.profile or args.check)
@@ -245,10 +301,25 @@ def main():
             print(f"Profile passed local checks. LAN DNS via VPN: {dns}")
             return 0
         program = MUTATE + INSTALL.replace("__PROFILE__", options).replace("__DNS__", dns)
+    elif args.install_ui:
+        program = MUTATE + """
+[ "$(uci -q get network.astrill.proto)" = wireguard ] || die "Install the Astrill profile first."
+__UI__
+/etc/init.d/rpcd restart
+echo "Sign in to LuCI and open Services > Astrill VPN."
+"""
+    elif args.restore:
+        remove = "rm -f " + " ".join(UI_FILES.values()) + " /tmp/luci-indexcache*"
+        program = MUTATE + RESTORE.replace("schedule_reboot", remove + "\nschedule_reboot")
     else:
-        program = MUTATE + RESTORE if args.restore else STATUS
+        program = VERIFY if args.verify else STATUS
+    if args.profile or args.install_ui:
+        try:
+            program = program.replace("__UI__", install_ui())
+        except OSError:
+            cli.exit(2, "Missing dashboard files. Download the full project including the luci folder.\n")
     try:
-        return subprocess.run(["ssh", "-T", f"root@{args.router}", "sh -s"], input=COMMON + program, text=True).returncode
+        return subprocess.run(["ssh", "-o", "ConnectTimeout=10", "-T", f"root@{args.router}", "sh -s"], input=COMMON + program, text=True).returncode
     except FileNotFoundError:
         cli.exit(2, "Install the OpenSSH client on this computer first.\n")
 
