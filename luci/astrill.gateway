@@ -1,11 +1,57 @@
 #!/bin/sh
 case "$1" in
-    list) echo '{"status":{}}'; exit 0 ;;
-    call) [ "$2" = status ] || exit 1 ;;
+    list) echo '{"status":{},"health":{}}'; exit 0 ;;
+    call) case "$2" in status|health) ;; *) exit 1 ;; esac ;;
     *) exit 1 ;;
 esac
 . /usr/share/libubox/jshn.sh
 json_init
+if [ "$2" = health ]; then
+    wan=$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@.up')
+    json_add_string wan "${wan:-unknown}"
+
+    handshakes=$(wg show astrill latest-handshakes 2>/dev/null)
+    if [ "$?" -ne 0 ]; then
+        handshake=down
+    else
+        epoch=$(printf '%s\n' "$handshakes" | awk 'NR==1 {print $2}')
+        age=$(( $(date +%s) - ${epoch:-0} ))
+        if [ "${epoch:-0}" -eq 0 ]; then handshake=waiting
+        elif [ "$age" -lt 0 ]; then handshake=clock
+        elif [ "$age" -le 180 ]; then handshake=recent
+        else handshake=stale
+        fi
+    fi
+    json_add_string handshake "$handshake"
+
+    if ip -4 route show table 51820 2>/dev/null | grep -Eq '^default .*dev astrill( |$)'; then
+        json_add_boolean route 1
+    else
+        json_add_boolean route 0
+    fi
+
+    lan_dev=$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@.l3_device')
+    if [ -n "$lan_dev" ] && ip -4 rule show | awk -v dev="$lan_dev" '
+        { iface=""; table=""; for (i=1;i<NF;i++) {
+            if ($i=="iif") iface=$(i+1)
+            if ($i=="lookup" || $i=="table") table=$(i+1)
+        }; if (iface==dev && table=="51820") found=1 }
+        END {exit !found}'; then
+        json_add_boolean policy 1
+    else
+        json_add_boolean policy 0
+    fi
+
+    # All three originally installed configs must still match their saved digests.
+    manifest=/root/astrill-before-install/applied.sha256
+    if [ ! -s "$manifest" ]; then baseline=unavailable
+    elif sha256sum -c "$manifest" >/dev/null 2>&1; then baseline=match
+    else baseline=changed
+    fi
+    json_add_string baseline "$baseline"
+    json_dump
+    exit 0
+fi
 json_add_string server "$(uci -q get network.astrill_peer.endpoint_host)"
 json_add_string dns "$(uci -q get dhcp.lan.dhcp_option | sed 's/^6,//;s/,/, /g')"
 # Explicit WG fields exclude private and preshared keys. One peer per profile.
@@ -15,10 +61,12 @@ if handshakes=$(wg show astrill latest-handshakes 2>/dev/null); then
     if [ "${epoch:-0}" -gt 0 ]; then
         json_add_int age "$(( $(date +%s) - epoch ))"
     fi
-    counters=$(wg show astrill transfer 2>/dev/null | awk 'NR==1 {print $2, $3}')
+    counters=$(wg show astrill transfer 2>/dev/null | awk 'NR==1 && NF==3 {print $2, $3}')
     set -- $counters
-    json_add_string received "${1:-0}"
-    json_add_string sent "${2:-0}"
+    if [ "$#" -eq 2 ]; then
+        json_add_string received "$1"
+        json_add_string sent "$2"
+    fi
 else
     json_add_boolean running 0
 fi

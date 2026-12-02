@@ -37,6 +37,10 @@ The wizard uses Python's Tk GUI. Select your local Astrill profile and enter the
 
 Sign in to OpenWrt's LuCI web interface from the LAN and open **Services → Astrill VPN**. It refreshes every five seconds and displays the server, client DNS, handshake age and traffic counters. **Stop tunnel** and **Start tunnel** control its current state. The configured tunnel starts again at boot. Stopping it interrupts client internet access. The page remains reachable from the LAN.
 
+**Live tunnel traffic** plots download and upload rates across the last five minutes while the page is open. Each reading uses the change in WireGuard byte counters. Pausing the tab, stopping the tunnel or resetting a counter can leave gaps. The chart history stays in the browser tab and clears on reload.
+
+Choose **Run health check** for a snapshot of the WAN link, handshake, VPN default route, LAN policy rule and any changes to the saved installation settings. A **Review** result includes a suggested next step. **Save report** downloads the timestamp and five results as a text file, with no IP addresses, server name or VPN keys. These local checks complement the client exit-IP and kill-switch tests below.
+
 New installs include the dashboard. To add it to an earlier installation, extract the updated project and run the following command from your computer. This adds the dashboard files and restarts the router's RPC service. Sign in again afterward.
 
 ```sh
