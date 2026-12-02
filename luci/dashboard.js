@@ -157,6 +157,108 @@ function healthPanel() {
     return E('section', { 'class': 'cbi-section' }, [E('h3', {}, _('Gateway health')), run, ' ', save, summary, results]);
 }
 
+function gatewayControls() {
+    const command = (method, params) => rpc.declare({ object: 'astrill.settings', method, params, reject: true });
+    const get = command('controls');
+    const pause = command('pause'), resume = command('resume'), allow = command('allow', ['domains']);
+    const change = command('favorite', ['name']), add = command('import_profile', ['name', 'profile']);
+    const count = E('strong'), state = E('span'), active = E('p');
+    const pick = E('select', { 'aria-label': _('Saved server') });
+    const domains = E('textarea', { rows: 3, 'aria-label': _('Allowed domains'), placeholder: 'example.com' });
+    const name = E('input', { type: 'text', maxlength: 32, placeholder: _('Favorite name'), 'aria-label': _('Favorite name') });
+    const file = E('input', { type: 'file', accept: '.conf', 'aria-label': _('Astrill WireGuard profile') });
+    const notice = E('p', { role: 'status' });
+    const writable = !!L.hasViewPermission(), secure = window.location.protocol === 'https:';
+    let busy = false, snapshot = null, edited = false, version = 0;
+    function button(label, action) {
+        const el = E('button', { type: 'button', 'class': 'btn' }, label);
+        el.addEventListener('click', action);
+        return el;
+    }
+    const toggle = button(_('Pause for 10 minutes'), () => perform(snapshot.paused ? resume : pause));
+    const saveAllow = button(_('Save allowlist'), () => perform(() => allow(domains.value), () => { edited = false; }));
+    const use = button(_('Switch server'), () => {
+        const target = pick.value;
+        if (window.confirm(_('Switch the VPN to %s? Active connections may briefly drop.').format(target)))
+            perform(() => change(target));
+    });
+    const importButton = button(_('Save favorite'), () => perform(async () => {
+        const chosen = file.files[0];
+        if (!chosen || chosen.size > 20000) throw Error(_('Choose an Astrill .conf file under 20 KB.'));
+        return add(name.value.trim(), await chosen.text());
+    }, () => { file.value = ''; name.value = ''; }));
+    function enable() {
+        const locked = busy || !writable || !snapshot;
+        toggle.disabled = saveAllow.disabled = domains.disabled = pick.disabled = locked;
+        use.disabled = locked || !pick.value || pick.value === snapshot.active;
+        importButton.disabled = file.disabled = name.disabled = locked || !secure;
+    }
+    pick.addEventListener('change', enable);
+    domains.addEventListener('input', () => { edited = true; });
+    async function perform(fn, after) {
+        if (busy || !snapshot || !writable) return;
+        busy = true;
+        version++;
+        enable();
+        notice.textContent = _('Applying…');
+        try {
+            const result = await fn();
+            if (!result || !result.ok) throw Error(result && result.error || _('Change failed.'));
+            if (after) after();
+            notice.textContent = _('Change saved.');
+        } catch (err) {
+            notice.textContent = err.message || _('Change failed. Try again.');
+        } finally {
+            busy = false;
+            await refresh();
+        }
+    }
+    async function refresh() {
+        if (busy) return;
+        const stamp = ++version;
+        try {
+            const s = await get();
+            if (stamp !== version) return;
+            if (!Array.isArray(s.names)) throw Error();
+            const previous = pick.value;
+            if (!snapshot || JSON.stringify(s.names) !== JSON.stringify(snapshot.names)) {
+                pick.replaceChildren(...s.names.map(n => E('option', { value: n }, n)));
+                pick.value = s.names.includes(previous) ? previous : s.active;
+            }
+            snapshot = s;
+            count.textContent = String(s.blocked);
+            state.textContent = !s.running ? _('DNS service offline') : s.paused
+                ? _('Paused · %d minutes remaining').format(Math.ceil(s.paused / 60)) : _('Filtering active');
+            toggle.textContent = s.paused ? _('Resume filtering') : _('Pause for 10 minutes');
+            if (!edited) domains.value = s.allowed.join('\n');
+            active.textContent = _('Selected profile: %s').format(s.active);
+        } catch (err) {
+            if (stamp !== version) return;
+            snapshot = null;
+            state.textContent = _('Filter status unavailable');
+            count.textContent = '—';
+            active.textContent = _('Favorites unavailable');
+        }
+        enable();
+    }
+    enable();
+    refresh();
+    poll.add(refresh, 10);
+    return E('div', {}, [
+        E('section', { 'class': 'cbi-section' }, [
+            E('h3', {}, _('Ad and tracker blocking')), state,
+            E('p', {}, [count, ' ' + _('DNS requests blocked today')]), toggle,
+            E('p', {}, _('Allowed domains and their subdomains pass through the filter. Enter one domain per line.')),
+            domains, E('p', {}, [saveAllow])
+        ]),
+        E('section', { 'class': 'cbi-section' }, [
+            E('h3', {}, _('Server favorites')), active, pick, ' ', use,
+            secure ? E('p', {}, [name, ' ', file, ' ', importButton])
+                : E('p', {}, _('Import favorites over SSH with --save-favorite, or open LuCI over HTTPS to upload a profile.'))
+        ]), notice
+    ]);
+}
+
 return view.extend({
     handleSaveApply: null, handleSave: null, handleReset: null,
 
@@ -169,7 +271,7 @@ return view.extend({
         let running = false, changing = false, generation = 0;
 
         const rows = [
-            ['server', _('VPN server')], ['dns', _('Client DNS')],
+            ['server', _('VPN server')], ['dns', _('Filter upstream DNS')],
             ['handshake', _('Last handshake')], ['received', _('Received')], ['sent', _('Sent')]
         ].map(function(entry) {
             fields[entry[0]] = E('div', { 'class': 'td' }, '—');
@@ -226,7 +328,7 @@ return view.extend({
             E('h2', {}, _('Astrill VPN')),
             E('div', { 'class': 'cbi-section' }, [heading, detail, E('div', { 'class': 'table' }, rows)]),
             E('div', { 'class': 'cbi-page-actions' }, [toggle]),
-            traffic.element, healthPanel()
+            traffic.element, gatewayControls(), healthPanel()
         ]);
     }
 });

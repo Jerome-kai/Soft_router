@@ -53,7 +53,7 @@ if [ "$2" = health ]; then
     exit 0
 fi
 json_add_string server "$(uci -q get network.astrill_peer.endpoint_host)"
-json_add_string dns "$(uci -q get dhcp.lan.dhcp_option | sed 's/^6,//;s/,/, /g')"
+json_add_string dns "$(uci -q get network.astrill.filter_dns | sed 's/,/, /g')"
 # Explicit WG fields exclude private and preshared keys. One peer per profile.
 if handshakes=$(wg show astrill latest-handshakes 2>/dev/null); then
     json_add_boolean running 1

@@ -1,7 +1,31 @@
 {
   "luci-app-astrill": {
     "description": "View the Astrill tunnel and control its running state",
-    "read": { "ubus": { "astrill.gateway": [ "status", "health" ] } },
-    "write": { "ubus": { "network.interface.astrill": [ "up", "down" ] } }
+    "read": {
+      "ubus": {
+        "astrill.gateway": [
+          "status",
+          "health"
+        ],
+        "astrill.settings": [
+          "controls"
+        ]
+      }
+    },
+    "write": {
+      "ubus": {
+        "network.interface.astrill": [
+          "up",
+          "down"
+        ],
+        "astrill.settings": [
+          "pause",
+          "resume",
+          "allow",
+          "favorite",
+          "import_profile"
+        ]
+      }
+    }
   }
 }

@@ -25,7 +25,7 @@ You also need a computer with Ethernet, a microSD reader, Python 3.8+ and the Op
 
 ## Install with the desktop wizard
 
-Download and extract the complete project. Keep the installer, `setup_wizard.py` and the `luci` folder together. After the [first-boot steps](#prepare-the-gateway), open a desktop terminal in the project folder and run the following command. On Windows you can use `py -3` instead.
+Download and extract the complete project. Keep the installer, `setup_wizard.py` and the `luci` and `gateway` folders together. After the [first-boot steps](#prepare-the-gateway), open a desktop terminal in the project folder and run the following command. On Windows you can use `py -3` instead.
 
 ```sh
 python3 install-astrill.py --wizard
@@ -35,17 +35,39 @@ The wizard uses Python's Tk GUI. Select your local Astrill profile and enter the
 
 ## Router dashboard
 
-Sign in to OpenWrt's LuCI web interface from the LAN and open **Services → Astrill VPN**. It refreshes every five seconds and displays the server, client DNS, handshake age and traffic counters. **Stop tunnel** and **Start tunnel** control its current state. The configured tunnel starts again at boot. Stopping it interrupts client internet access. The page remains reachable from the LAN.
+Sign in to OpenWrt's LuCI web interface from the LAN and open **Services → Astrill VPN**. It refreshes every five seconds and displays the server, filter upstream DNS, handshake age and traffic counters. **Stop tunnel** and **Start tunnel** control its current state. The configured tunnel starts again at boot. Stopping it interrupts client internet access. The page remains reachable from the LAN.
 
 **Live tunnel traffic** plots download and upload rates across the last five minutes while the page is open. Each reading uses the change in WireGuard byte counters. Pausing the tab, stopping the tunnel or resetting a counter can leave gaps. The chart history stays in the browser tab and clears on reload.
 
 Choose **Run health check** for a snapshot of the WAN link, handshake, VPN default route, LAN policy rule and any changes to the saved installation settings. A **Review** result includes a suggested next step. **Save report** downloads the timestamp and five results as a text file, with no IP addresses, server name or VPN keys. These local checks complement the client exit-IP and kill-switch tests below.
 
-New installs include the dashboard. To add it to an earlier installation, extract the updated project and run the following command from your computer. This adds the dashboard files and restarts the router's RPC service. Sign in again afterward.
+### Upgrade an existing gateway
+
+Extract the complete project and run the command below from the computer connected to the router. It keeps the active Astrill profile, installs the DNS service from the OpenWrt package feed and reboots. Renew the client's DHCP lease afterward. New wizard installations already include these features. The smaller `--install-ui` update is available once a gateway has the new DNS configuration.
 
 ```sh
-python3 install-astrill.py --router 192.168.77.1 --install-ui
+python3 install-astrill.py --router 192.168.77.1 --upgrade
 ```
+
+### Ad and tracker blocking
+
+The dashboard shows requests blocked today, using the router's local date. Counts update every few seconds and reset on reboot. **Pause for 10 minutes** temporarily permits listed domains and expires automatically, even if the browser closes. **Resume filtering** ends the pause early. To fix a site persistently, enter its domain in **Allowed domains** and save. The exception includes subdomains. Changes take effect within about two seconds. Devices may keep a DNS answer until their cache expires.
+
+The gateway filters ordinary IPv4 UDP and TCP DNS from the LAN. It advertises its LAN address over DHCP and redirects port 53 queries to the local filter. Each upstream socket is bound to the WireGuard interface. If forwarding fails, the client gets a DNS failure. The filter keeps aggregate counts in RAM and does not record client browsing histories. Apps using encrypted DNS manage their own lookups. Ads served from a site's own domain, including many video ads, may still appear.
+
+The bundled list is an offline snapshot of AdAway's default mobile ad and analytics list. Its source, license and contributor credits are preserved in `gateway/adaway.hosts`. To update the snapshot, replace that file with the upstream hosts file and run `--install-ui` on the upgraded gateway. [AdAway list and attribution](https://github.com/AdAway/adaway.github.io/blob/master/hosts.txt)
+
+**Quick test from a LAN computer.** Run `nslookup analytics.163.com 192.168.77.1` with the bundled list active. Expect an NXDOMAIN result and an increased blocked count. A fresh `nslookup example.com 192.168.77.1` should resolve. Stop the tunnel and repeat the second lookup. It should fail, including during a pause. Restart the tunnel and confirm it resolves again.
+
+### Server favorites
+
+Your first profile appears as **Installed**. In LuCI over HTTPS, enter a name, choose another Astrill WireGuard export, and click **Save favorite**. If you normally use HTTP for LuCI, import the key over SSH with the command below. Each favorite stores its complete peer, credentials, addresses, and DNS settings privately on the gateway.
+
+```sh
+python3 install-astrill.py --router 192.168.77.1 --save-favorite ~/Downloads/tokyo.conf --name Tokyo
+```
+
+Select a saved profile and choose **Switch server**. Existing connections may drop briefly. The router applies the change without a reboot. Check the new handshake and client exit IP. If a server is unreachable, switch back to **Installed** or another working favorite from the LAN. The selected profile and allowlist survive reboot.
 
 ## Install from the command line
 
@@ -58,7 +80,7 @@ python3 install-astrill.py --router 192.168.77.1 --profile ~/Downloads/astrill.c
 
 The first command checks the local file. The second logs into the router over SSH, installs WireGuard from the official package feed when needed, saves the three original config files in `/root/astrill-before-install`, applies the new settings and reboots. Authenticate with the router's root password or SSH key. The installer reads your Astrill profile locally and sends the required fields through that SSH connection. It needs no Astrill account password.
 
-OpenWrt supplies LAN DHCP. LAN clients receive the profile's IPv4 DNS servers, or Cloudflare `1.1.1.1` if the profile has none. A policy routing rule sends incoming LAN IPv4 traffic into WireGuard. The firewall allows LAN forwarding only toward the VPN and blocks client DNS queries to the router itself. IPv6 advertisements and DHCPv6 are disabled on LAN. The router uses its ordinary uplink for its own package downloads, time synchronization and endpoint DNS. Check the VPN exit from a **client**.
+OpenWrt supplies LAN DHCP. The gateway filters client DNS and uses the active profile's IPv4 resolvers, with Cloudflare `1.1.1.1` as the default for a profile without IPv4 DNS. The LAN policy rule and firewall direct client internet traffic into WireGuard. A second LAN rule returns unreachable if the VPN route disappears during a switch. IPv6 advertisements and DHCPv6 are disabled on LAN. The router uses its ordinary uplink for its own package downloads, time synchronization and endpoint DNS. Check the VPN exit from a **client**.
 
 ## Verify before connecting other devices
 
@@ -77,9 +99,9 @@ For wireless devices, connect the R4S LAN to a separate access point in bridge/A
 
 ## Change server or recover
 
-To change servers, generate another full-tunnel IPv4 profile and rerun the install command with its path. A refresh uses the saved baseline and checks whether the network, DHCP or firewall settings have changed since the previous install. To diagnose a missing handshake, check the WAN address, router time, and whether the same profile works from your ISP. Disconnect the other test client before retrying. If the router has internet but package installation fails, verify its clock and package-feed reachability.
+Use **Server favorites** for routine changes. To replace the **Installed** profile, generate another full-tunnel IPv4 profile and rerun the install command with its path. A refresh uses the saved baseline and checks whether the network, DHCP or firewall settings have changed since the previous install. To diagnose a missing handshake, check the WAN address, router time, and whether the same profile works from your ISP. Disconnect the other test client before retrying. If the router has internet but package installation fails, verify its clock and package-feed reachability.
 
-To return to the pre-install settings, disconnect downstream clients, keep the wired setup computer connected and run the command below. It restores the saved network, DHCP and firewall files and reboots. This replaces subsequent edits to those files and re-enables the original direct internet path. Installed WireGuard packages stay available. If the card becomes inaccessible, a fresh OpenWrt image on a second card provides independent recovery.
+To return to the pre-install settings, disconnect downstream clients, keep the wired setup computer connected and run the command below. It restores the saved network, DHCP and firewall files and reboots. This replaces subsequent edits to those files and re-enables the original direct internet path. Restore stops the filter and removes its dashboard and service files. Saved profiles and allowlist stay in the root-only `/etc/astrill-gateway` directory for a later installation. Installed packages stay available. If the card becomes inaccessible, a fresh OpenWrt image on a second card provides independent recovery.
 
 ```sh
 python3 install-astrill.py --router 192.168.77.1 --restore

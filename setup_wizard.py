@@ -78,7 +78,7 @@ class Wizard:
     def review(self, result):
         self.clear("Review installation")
         self.note(f"Router   {self.router.get()}\nProfile   {Path(self.profile.get()).name}\n{result.strip()}")
-        self.note("Install saves the current router configuration, installs the Astrill dashboard, changes LAN routing and reboots the gateway. Connected clients will briefly disconnect.")
+        self.note("Install saves the current router configuration, installs the Astrill dashboard and ad filter, changes LAN routing and reboots the gateway. Connected clients will briefly disconnect.")
         self.note("Keep the terminal open. OpenSSH may ask you to confirm the router identity or enter its root password there.")
         self.button("Install and reboot router", lambda: self.run(
             ["--profile", self.profile.get()], "Installing on the gateway", self.verify_page, self.inputs))
