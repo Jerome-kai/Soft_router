@@ -1,5 +1,10 @@
-"""Grant tailnet clients access to the NAS SMB listener through firewall4."""
+"""Manage tailnet-only NAS access and optional single-peer HTTPS administration."""
+import hashlib
+import http.client
+import ipaddress
+import json
 import os
+import ssl
 from pathlib import Path
 import re
 import subprocess
@@ -49,10 +54,83 @@ def check_shares():
         raise ValueError("Set the SMB interface to LAN in Network Shares.")
     listed = run("uci", "show", "ksmbd", capture_output=True).stdout.splitlines()
     shares = [line.split("=")[0] for line in listed if line.endswith("=share")]
+    history = "ksmbd.astrill_history"
+    if history in shares:
+        if any(get(history + "." + key) != value for key, value in {
+                "path": "/var/run/astrill-history", "name": "BackupHistory", "read_only": "yes",
+                "users": "astrillnas", "guest_ok": "no", "force_root": "0"}.items()):
+            raise ValueError("The BackupHistory share must be read-only and private.")
+        shares.remove(history)
     if not shares or any(section not in ("ksmbd.astrill_disk1", "ksmbd.astrill_disk2") or
                          get(section + ".guest_ok") != "no" or get(section + ".users") != "astrillnas" or
                          get(section + ".force_root") not in ("", "0") for section in shares):
         raise ValueError("Remote access expects password-protected, enrolled Drive1 or Drive2 shares.")
+
+
+def access_rules(admin):
+    if not admin:
+        return RULES
+    address = ipaddress.IPv4Address(admin)
+    if address not in ipaddress.ip_network("100.64.0.0/10"):
+        raise ValueError("Use the Tailscale IPv4 address of your admin phone or laptop.")
+    return dict(RULES, input=f'iifname "tailscale0" ip saddr {address} tcp dport 443 accept\n' + INPUT)
+
+
+def apply_rules(admin):
+    ruleset = access_rules(admin)
+    for chain, rules in ruleset.items():
+        folder = INCLUDES / chain
+        folder.mkdir(parents=True, exist_ok=True)
+        atomic(folder / "01-astrill-private-smb.nft", rules)
+    run("fw4", "check")
+    run("/etc/init.d/firewall", "reload")
+    for chain, rules in ruleset.items():
+        live = run("nft", "-nn", "list", "chain", "inet", "fw4", chain, capture_output=True).stdout
+        if not all(rule in live for rule in rules.splitlines()):
+            raise ValueError("Private-access firewall rules are not active.")
+
+
+def saved_admin():
+    try:
+        return (MANAGED / "dashboard-ip").read_text().strip()
+    except FileNotFoundError:
+        return ""
+
+
+def dashboard(admin):
+    if not MANAGED.is_dir() or not (INCLUDES / "input/01-astrill-private-smb.nft").exists():
+        raise ValueError("Enable managed Tailscale NAS access first.")
+    previous = saved_admin()
+    if admin:
+        access_rules(admin)
+        peers = json.loads(run("tailscale", "status", "--json", capture_output=True).stdout)
+        if not any(admin in peer.get("TailscaleIPs", []) for peer in (peers.get("Peer") or {}).values()):
+            raise ValueError("Choose a peer visible in the router's Tailscale network.")
+        address = run("tailscale", "ip", "-4", capture_output=True).stdout.strip()
+        # Read the certificate through the already authenticated LAN SSH setup session.
+        client = http.client.HTTPSConnection(address, timeout=5, context=ssl._create_unverified_context())
+        try:
+            client.connect()
+            fingerprint = hashlib.sha256(client.sock.getpeercert(binary_form=True)).hexdigest()
+            client.request("GET", "/cgi-bin/luci/")
+            if client.getresponse().status not in (200, 302, 303, 403):
+                raise ValueError("LuCI HTTPS is unavailable on this router.")
+        finally:
+            client.close()
+    try:
+        apply_rules(admin)
+        atomic(MANAGED / "dashboard-ip", admin)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        try:
+            apply_rules(previous)
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            run("/etc/init.d/tailscale", "stop")
+        raise
+    if admin:
+        print(f"Dashboard for {admin}: https://{address}/cgi-bin/luci/")
+        print(f"Router certificate SHA-256: {fingerprint}")
+    else:
+        print("Remote dashboard access disabled. NAS access remains available.")
 
 
 def enable():
@@ -64,16 +142,7 @@ def enable():
     if not MANAGED.exists() and (Path("/etc/init.d/tailscale").exists() or Path("/etc/tailscale/tailscaled.state").exists()):
         raise ValueError("An existing Tailscale installation is already managed separately.")
     MANAGED.mkdir(mode=0o700, exist_ok=True)
-    for chain, rules in RULES.items():
-        folder = INCLUDES / chain
-        folder.mkdir(parents=True, exist_ok=True)
-        atomic(folder / "01-astrill-private-smb.nft", rules)
-    run("fw4", "check")
-    run("/etc/init.d/firewall", "reload")
-    for chain, rules in RULES.items():
-        live = run("nft", "-nn", "list", "chain", "inet", "fw4", chain, capture_output=True).stdout
-        if not all(rule in live for rule in rules.splitlines()):
-            raise ValueError("Private-access firewall rules are not active.")
+    apply_rules(saved_admin())
     if not Path("/usr/sbin/tailscale").is_file():
         run("apk", "update")
         run("apk", "add", "tailscale")
@@ -106,6 +175,7 @@ def disable():
     for chain in RULES:
         (INCLUDES / chain / "01-astrill-private-smb.nft").unlink(missing_ok=True)
     run("/etc/init.d/firewall", "reload")
+    (MANAGED / "dashboard-ip").unlink(missing_ok=True)
     print("Private NAS access is off. Local SMB shares are available.")
 
 
@@ -113,6 +183,10 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["enable"]:
             enable()
+        elif sys.argv[1:] == ["dashboard-off"]:
+            dashboard("")
+        elif len(sys.argv) == 3 and sys.argv[1] == "dashboard":
+            dashboard(sys.argv[2])
         elif sys.argv[1:] == ["disable"]:
             disable()
         else:

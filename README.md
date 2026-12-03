@@ -50,13 +50,15 @@ The wizard uses Python's Tk GUI. Select your local Astrill profile and enter the
 
 ## Router dashboard
 
-Sign in to OpenWrt's LuCI web interface from the LAN and open **Services → Astrill VPN**. It refreshes every five seconds and displays the server, filter upstream DNS, handshake age and traffic counters. **Stop tunnel** and **Start tunnel** control its current state. The configured tunnel starts again at boot. Stopping it interrupts client internet access. The page remains reachable from the LAN.
+Sign in to OpenWrt's LuCI web interface from the LAN and open **Services → Astrill VPN**. It refreshes every five seconds and displays the server, profile DNS, handshake age and traffic counters. **Stop tunnel** and **Start tunnel** control its current state. The configured tunnel starts again at boot. Stopping it interrupts client internet access. The page remains reachable from the LAN.
 
 **Live tunnel traffic** plots download and upload rates across the last five minutes while the page is open. Each reading uses the change in WireGuard byte counters. Pausing the tab, stopping the tunnel or resetting a counter can leave gaps. The chart history stays in the browser tab and clears on reload.
 
-Choose **Run health check** for a snapshot of the WAN link, handshake, VPN default route, LAN policy rule and any changes to the saved installation settings. A **Review** result includes a suggested next step. **Save report** downloads the timestamp and five results as a text file, with no IP addresses, server name or VPN keys. These local checks complement the client exit-IP and kill-switch tests below.
+Choose **Run health check** for a snapshot of the WAN link, handshake, VPN default route, LAN policy rule and any changes to the saved installation settings. A **Review** result includes a suggested next step. **Save report** downloads the timestamp and six results as a text file, with no IP addresses, server name or VPN keys. These local checks complement the client exit-IP and kill-switch tests below.
 
 ### Upgrade an existing gateway
+
+Use this upgrade to add the VPN egress guard, SQM controls and DNS protection to a router installed from an earlier project ZIP.
 
 Extract the complete project and run the command below from the computer connected to the router. It keeps the active Astrill profile, installs the DNS service from the OpenWrt package feed and reboots. Renew the client's DHCP lease afterward. New wizard installations already include these features. The smaller `--install-ui` update is available once a gateway has the new DNS configuration.
 
@@ -66,13 +68,27 @@ python3 install-astrill.py --router 192.168.77.1 --upgrade
 
 ### Ad and tracker blocking
 
-The dashboard shows requests blocked today, using the router's local date. Counts update every few seconds and reset on reboot. **Pause for 10 minutes** temporarily permits listed domains and expires automatically, even if the browser closes. **Resume filtering** ends the pause early. To fix a site persistently, enter its domain in **Allowed domains** and save. The exception includes subdomains. Changes take effect within about two seconds. Devices may keep a DNS answer until their cache expires.
+The dashboard shows requests blocked today, using the router's local date. Counts update every few seconds and reset on reboot. **Pause ad blocking for 10 minutes** temporarily permits listed domains and expires automatically, even if the browser closes. **Resume ad blocking** ends the pause early. To fix a site persistently, enter its domain in **Allowed domains** and save. The exception includes subdomains. Changes take effect within about two seconds. Devices may keep a DNS answer until their cache expires.
 
 The gateway filters ordinary IPv4 UDP and TCP DNS from the LAN. It advertises its LAN address over DHCP and redirects port 53 queries to the local filter. Each upstream socket is bound to the WireGuard interface. If forwarding fails, the client gets a DNS failure. The filter keeps aggregate counts in RAM and does not record client browsing histories. Apps using encrypted DNS manage their own lookups. Ads served from a site's own domain, including many video ads, may still appear.
 
 The bundled list is an offline snapshot of AdAway's default mobile ad and analytics list. Its source, license and contributor credits are preserved in `gateway/adaway.hosts`. To update the snapshot, replace that file with the upstream hosts file and run `--install-ui` on the upgraded gateway. [AdAway list and attribution](https://github.com/AdAway/adaway.github.io/blob/master/hosts.txt)
 
 **Quick test from a LAN computer.** Run `nslookup analytics.163.com 192.168.77.1` with the bundled list active. Expect an NXDOMAIN result and an increased blocked count. A fresh `nslookup example.com 192.168.77.1` should resolve. Stop the tunnel and repeat the second lookup. It should fail, including during a pause. Restart the tunnel and confirm it resolves again.
+
+### Client privacy and DNS protection
+
+The R5C inspects ordinary DNS request names, alias targets, and address records in upstream replies. Under **Services → Astrill VPN → DNS protection**, add domains to block a site and its subdomains. These blocks take precedence over the allowlist and stay active during an ad-filter pause. The reply check also rejects a public name that resolves to a local address such as your router or NAS. For an intentional split-DNS service, put its specific hostname in **Allowed domains**. A custom name block returns NXDOMAIN. A rejected reply returns REFUSED. Existing DNS cache entries can last until their TTL expires.
+
+Enable **Use Quad9 malware filtering through Astrill** to send the router's filtered queries to Quad9's threat-blocking resolvers. This is optional because it changes who receives the queries and can affect VPN-specific hostnames. Both resolvers are reached through WireGuard. If both are unavailable, DNS fails closed. The router keeps aggregate local block counts. The count excludes decisions made by Quad9. Apps using their own encrypted DNS or connecting directly by IP can bypass domain filtering. HTTPS page contents remain encrypted. [Quad9 service details](https://docs.quad9.net/services/)
+
+For ISP privacy, an additional firewall rule drops forwarded packets from the protected LAN whenever the outgoing interface differs from Astrill. This covers both Ethernet and wireless clients. **Run health check** checks the live rule. Use the tunnel-stop test below from a client to check actual behavior. Your ISP can still see the VPN endpoint, timing and traffic volume and may identify WireGuard. The router's own management traffic, including resolving a VPN server hostname before connection, uses the ordinary uplink.
+
+### Quality of service for calls, games and backups
+
+From a wired client on Astrill, measure upload and download with the network otherwise idle. Open **Services → Astrill VPN → Configure SQM QoS** (also **Network → SQM QoS**). Enable an SQM instance on **astrill** and choose **cake** with **piece_of_cake.qos**. Enter about 90% of each measured VPN speed in **kbit/s**. For a measured 100 Mbps down and 20 Mbps up, start with **90000** and **18000**. Save and apply. A new install leaves shaping off until you enter rates for your connection. Existing SQM settings are preserved.
+
+CAKE shares capacity among flows inside the tunnel before encryption on upload and after decryption on download. Copying files locally between a laptop and the NAS stays on the LAN. To test, ping a public host from one client while a second client uploads through Astrill. Compare latency and throughput with SQM enabled and disabled. Adjust each rate if latency still spikes. Disable that SQM instance to remove the cap.
 
 ### Server favorites
 
@@ -176,9 +192,31 @@ Install Tailscale on the phone or laptop you will take away and sign in to that 
 | iPhone or iPad | In Files → Browse → … → Connect to Server, enter `smb://TAILSCALE_IP` and select the share. |
 | Android | In an SMB-capable file manager, add `TAILSCALE_IP` as the server and choose Drive1 or Drive2. |
 
-Use **astrillnas** and its SMB password. Open a small file to verify the connection. TCP port 445 is accepted on the Tailscale interface, other inbound services are dropped, and forwarding between the tailnet and the LAN is blocked. Your upstream router needs no public SMB port forward. This setup uses Tailscale for reaching your files and Astrill for the LAN's internet traffic. A client with its own VPN may need to switch its active VPN to Tailscale to connect.
+Use **astrillnas** and its SMB password. Open a small file to verify the connection. By default, TCP port 445 is accepted on the Tailscale interface, other inbound services are dropped, and forwarding between the tailnet and the LAN is blocked. Your upstream router needs no public SMB port forward. This setup uses Tailscale for reaching your files and Astrill for the LAN's internet traffic. A client with its own VPN may need to switch its active VPN to Tailscale to connect.
 
 Run `python3 install-astrill.py --disable-remote-access` from the LAN to disconnect the managed endpoint and return SMB to its LAN binding. If a client device is lost, remove that device in your Tailscale admin console. Backups and remote access have independent switches and remain managed separately from VPN profile restore. [Tailscale client downloads](https://tailscale.com/download) · [Tailnet access controls](https://tailscale.com/kb/1018/acls)
+
+### Browse older backups from a phone or laptop
+
+After enabling nightly backups, run the following once on the LAN. It mounts completed snapshots as the read-only **BackupHistory** share. Use the same Tailscale connection and SMB login as Drive1. Open a dated folder and copy the old file onto your device. The share reads from Drive2 on demand, so it needs no second copy of the files. The encrypted repository and recovery key stay outside the share.
+
+```sh
+python3 install-astrill.py --enable-backup-history
+```
+
+The share is also available on the home LAN. Use `--disable-backup-history` before unmounting Drive2, or to stop sharing history while keeping nightly backups.
+
+### Manage the router dashboard from away
+
+With remote NAS access working, find the **Tailscale IPv4 of the phone or laptop** you will use to manage the router. On the LAN, run the command below with that address in place of the example. The installer checks that the device is visible to the router on Tailscale and prints the router's HTTPS URL and certificate fingerprint.
+
+```sh
+python3 install-astrill.py --allow-remote-dashboard 100.80.12.34
+```
+
+On that device, connect to Tailscale and open the printed URL. For a self-signed certificate, compare the certificate's SHA-256 fingerprint to the one printed on the LAN before signing in. Use your **LuCI login** for the dashboard and your **NAS login** for files. The HTTPS rule authorizes one device. Running the command with another device replaces it. On cellular, check that you can open **Services → Astrill VPN** and **Network → SQM QoS**. A second tailnet device should still be unable to open the dashboard. If your tailnet uses custom access rules, that device also needs access to the router on TCP 443. SSH and forwarding to other home devices stay blocked.
+
+Run `python3 install-astrill.py --disable-remote-dashboard` from the LAN to revoke remote administration while keeping remote file access. If the admin device is lost, remove it from your Tailscale account and revoke the dashboard rule. No WAN port forwarding is required.
 
 ## Change server or recover
 

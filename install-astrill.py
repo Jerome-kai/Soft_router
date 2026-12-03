@@ -179,6 +179,11 @@ set network.astrill_clients=rule
 set network.astrill_clients.in='lan'
 set network.astrill_clients.lookup='51820'
 set network.astrill_clients.priority='10000'
+set firewall.astrill_egress=include
+set firewall.astrill_egress.type='nftables'
+set firewall.astrill_egress.path='/usr/share/astrill/egress.nft'
+set firewall.astrill_egress.position='chain-prepend'
+set firewall.astrill_egress.chain='forward'
 set firewall.astrill=zone
 set firewall.astrill.name='astrill'
 add_list firewall.astrill.network='astrill'
@@ -286,6 +291,9 @@ ip -4 rule show | awk -v dev="$lan_dev" '$0 ~ ("iif " dev " ") && /lookup 51820/
     die "The LAN policy routing rule is missing."
 [ "$(uci -q get 'firewall.@forwarding[0].dest')" = astrill ] ||
     die "Check the LAN forwarding destination."
+nft list chain inet fw4 forward | grep -Fq 'drop comment "Astrill LAN egress guard"' ||
+    die "Live client egress guard missing. Run --upgrade and verify again."
+echo "Live LAN egress guard verified."
 echo "Recent WireGuard handshake, LAN policy route and VPN forwarding configuration verified."
 """ + WIFI_VERIFY
 
@@ -306,6 +314,7 @@ GATEWAY_FILES = {
     "settings.py": "/usr/lib/astrill/settings.py",
     "profile_reader.py": "/usr/lib/astrill/profile_reader.py",
     "filter.py": "/usr/lib/astrill/filter.py",
+    "egress.nft": "/usr/share/astrill/egress.nft",
     "adaway.hosts": "/usr/share/astrill/adaway.hosts",
 }
 
@@ -320,6 +329,10 @@ fi
 if ! [ -f /www/cgi-bin/luci ] || ! [ -x /etc/init.d/rpcd ]; then
     apk update
     apk add luci
+fi
+if [ ! -f /usr/share/luci/menu.d/luci-app-sqm.json ] || [ ! -x /usr/lib/sqm/run.sh ]; then
+    apk update
+    apk add luci-app-sqm sqm-scripts
 fi
 ("""]
     commands.append("umask 022")
@@ -372,7 +385,7 @@ def nas_addon(files):
 """]
     for source, target in files.items():
         payload = base64.encodebytes((base / source).read_bytes()).decode("ascii")
-        mode = "755" if "/rpcd/" in target and not target.endswith(".json") else "644"
+        mode = "755" if target.startswith(("/etc/init.d/", "/usr/libexec/rpcd/")) else "644"
         steps.append(f"""(
 umask 022
 mkdir -p '{target.rsplit('/', 1)[0]}'
@@ -418,6 +431,8 @@ def main():
     modes.add_argument("--save-favorite", type=Path, help="save an Astrill export on the gateway over SSH")
     cli.add_argument("--name", help="favorite name for --save-favorite")
     modes.add_argument("--install-nas", action="store_true", help="add optional LAN file sharing and enroll up to two USB drives")
+    modes.add_argument("--enable-backup-history", action="store_true", help="share completed snapshots read-only over SMB")
+    modes.add_argument("--disable-backup-history", action="store_true", help="stop sharing historical snapshots")
     modes.add_argument("--enable-backups", action="store_true", help="configure nightly Drive1 snapshots on Drive2")
     modes.add_argument("--disable-backups", action="store_true", help="pause the backup schedule and retain snapshots")
     modes.add_argument("--backup-now", action="store_true", help="take a Drive1 snapshot now")
@@ -425,6 +440,8 @@ def main():
     modes.add_argument("--recover-backup", metavar="SNAPSHOT_ID", help="download a snapshot to a new local tar file")
     cli.add_argument("--output", type=Path, help="new tar file for --recover-backup")
     modes.add_argument("--install-remote-access", action="store_true", help="enable private Tailscale access to SMB")
+    modes.add_argument("--allow-remote-dashboard", type=ipaddress.IPv4Address, metavar="ADMIN_TAILSCALE_IP", help="allow LuCI HTTPS from one tailnet device")
+    modes.add_argument("--disable-remote-dashboard", action="store_true", help="remove tailnet dashboard access and keep file sharing")
     modes.add_argument("--disable-remote-access", action="store_true", help="disconnect the managed Tailscale NAS endpoint")
     modes.add_argument("--install-ui", action="store_true", help="add the LuCI dashboard to an existing Astrill gateway")
     modes.add_argument("--wizard", action="store_true", help="open the graphical installation wizard")
@@ -488,14 +505,29 @@ __PAYLOAD__
 echo "$result"
 [ "$(echo "$result" | jsonfilter -e '@.ok')" = true ]
 """.replace("__PAYLOAD__", payload)
-    elif args.enable_backups or args.install_remote_access:
+    elif args.enable_backup_history:
+        program = nas_addon({"history.py": "/usr/lib/astrill-nas/history.py",
+                             "history.init": "/etc/init.d/astrill-history",
+                             "backup.py": "/usr/lib/astrill-nas/backup.py"}) + """
+[ -s /etc/astrill-nas-backup/config ] || die "Enable nightly backups first."
+apk update
+apk add kmod-fuse fuse-utils
+python3 /usr/lib/astrill-nas/history.py enable
+"""
+    elif args.disable_backup_history:
+        program = MUTATE + "python3 /usr/lib/astrill-nas/history.py disable\n"
+    elif args.enable_backups or args.install_remote_access or args.allow_remote_dashboard or args.disable_remote_dashboard:
         try:
             if args.enable_backups:
                 program = enable_backups()
             else:
-                program = nas_addon({"remote.py": "/usr/lib/astrill-nas/remote.py"}) + """
-python3 /usr/lib/astrill-nas/remote.py enable
-"""
+                operation = "enable"
+                if args.allow_remote_dashboard:
+                    operation = f"dashboard {args.allow_remote_dashboard}"
+                elif args.disable_remote_dashboard:
+                    operation = "dashboard-off"
+                program = nas_addon({"remote.py": "/usr/lib/astrill-nas/remote.py"})
+                program += f"python3 /usr/lib/astrill-nas/remote.py {operation}\n"
         except OSError:
             cli.exit(2, "Extract the complete project including the nas folder.\n")
     elif args.disable_remote_access:

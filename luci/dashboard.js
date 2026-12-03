@@ -125,6 +125,7 @@ function healthPanel() {
                 [_('WireGuard handshake'), s.handshake === 'recent', handshakeHelp[s.handshake] || _('Check tunnel status.')],
                 [_('VPN default route'), s.route === true, _('Start the tunnel and check routing table 51820.')],
                 [_('LAN policy rule'), s.policy === true, _('Check the LAN interface rule for table 51820.')],
+                [_('VPN-only client firewall'), s.guard === true, _('Run the installer upgrade and verify the live egress guard.')],
                 [_('Installed configuration'), s.baseline === 'match', s.baseline === 'changed' ?
                     _('Settings have changed. Review network, firewall and DHCP edits.') : _('The install baseline is unavailable.')]
             ];
@@ -135,7 +136,7 @@ function healthPanel() {
                 lines.push(name + ' — ' + result + (ok ? '' : '. ' + hint));
                 results.appendChild(E('li', {}, [E('strong', {}, name), ' — ' + result + (ok ? '' : '. ' + hint)]));
             }
-            summary.textContent = _('%d of 5 checks passed').format(rows.filter(r => r[1]).length) + ' · ' + time.toLocaleTimeString();
+            summary.textContent = _('%d of 6 checks passed').format(rows.filter(r => r[1]).length) + ' · ' + time.toLocaleTimeString();
             report = ['Astrill gateway', time.toISOString(), ...lines].join('\n') + '\n';
             save.disabled = false;
         } catch (error) {
@@ -161,6 +162,10 @@ function gatewayControls() {
     const command = (method, params) => rpc.declare({ object: 'astrill.settings', method, params, reject: true });
     const get = command('controls');
     const pause = command('pause'), resume = command('resume'), allow = command('allow', ['domains']);
+    const protect = command('protection', ['domains', 'quad9', 'rebind']);
+    const blockedDomains = E('textarea', { rows: 3, 'aria-label': _('Blocked domains'), placeholder: 'example.com' });
+    const quad9 = E('input', { type: 'checkbox' }), rebind = E('input', { type: 'checkbox' });
+    let protectionEdited = false;
     const change = command('favorite', ['name']), add = command('import_profile', ['name', 'profile']);
     const count = E('strong'), state = E('span'), active = E('p');
     const pick = E('select', { 'aria-label': _('Saved server') });
@@ -175,8 +180,13 @@ function gatewayControls() {
         el.addEventListener('click', action);
         return el;
     }
-    const toggle = button(_('Pause for 10 minutes'), () => perform(snapshot.paused ? resume : pause));
+    const toggle = button(_('Pause ad blocking for 10 minutes'), () => perform(snapshot.paused ? resume : pause));
     const saveAllow = button(_('Save allowlist'), () => perform(() => allow(domains.value), () => { edited = false; }));
+    const saveProtection = button(_('Save DNS protection'), () => perform(
+        () => protect(blockedDomains.value, quad9.checked, rebind.checked), () => { protectionEdited = false; }));
+    for (const field of [blockedDomains, quad9, rebind]) {
+        field.addEventListener('input', () => { protectionEdited = true; });
+    }
     const use = button(_('Switch server'), () => {
         const target = pick.value;
         if (window.confirm(_('Switch the VPN to %s? Active connections may briefly drop.').format(target)))
@@ -190,6 +200,7 @@ function gatewayControls() {
     function enable() {
         const locked = busy || !writable || !snapshot;
         toggle.disabled = saveAllow.disabled = domains.disabled = pick.disabled = locked;
+        saveProtection.disabled = blockedDomains.disabled = quad9.disabled = rebind.disabled = locked || !snapshot.protection;
         use.disabled = locked || !pick.value || pick.value === snapshot.active;
         importButton.disabled = file.disabled = name.disabled = locked || !secure;
     }
@@ -228,9 +239,14 @@ function gatewayControls() {
             snapshot = s;
             count.textContent = String(s.blocked);
             state.textContent = !s.running ? _('DNS service offline') : s.paused
-                ? _('Paused · %d minutes remaining').format(Math.ceil(s.paused / 60)) : _('Filtering active');
-            toggle.textContent = s.paused ? _('Resume filtering') : _('Pause for 10 minutes');
+                ? _('Ad blocking paused · %d minutes remaining').format(Math.ceil(s.paused / 60)) : _('Filtering active');
+            toggle.textContent = s.paused ? _('Resume ad blocking') : _('Pause ad blocking for 10 minutes');
             if (!edited) domains.value = s.allowed.join('\n');
+            if (s.protection && !protectionEdited) {
+                blockedDomains.value = s.protection.denied.join('\n');
+                quad9.checked = s.protection.quad9;
+                rebind.checked = s.protection.rebind;
+            }
             active.textContent = _('Selected profile: %s').format(s.active);
         } catch (err) {
             if (stamp !== version) return;
@@ -246,10 +262,22 @@ function gatewayControls() {
     poll.add(refresh, 10);
     return E('div', {}, [
         E('section', { 'class': 'cbi-section' }, [
-            E('h3', {}, _('Ad and tracker blocking')), state,
+            E('h3', {}, _('DNS filtering')), state,
             E('p', {}, [count, ' ' + _('DNS requests blocked today')]), toggle,
-            E('p', {}, _('Allowed domains and their subdomains pass through the filter. Enter one domain per line.')),
+            E('p', {}, _('Allow ad domains or private DNS answers for these names and their subdomains. Enter one domain per line.')),
             domains, E('p', {}, [saveAllow])
+        ]),
+        E('section', { 'class': 'cbi-section' }, [
+            E('h3', {}, _('DNS protection')),
+            E('p', {}, E('label', {}, [rebind, ' ', _('Reject DNS replies pointing to private or local addresses')])),
+            E('p', {}, E('label', {}, [quad9, ' ', _('Use Quad9 malware filtering through Astrill')])),
+            E('p', {}, _('Always block these domains and their subdomains, including during an ad-filter pause.')),
+            blockedDomains, E('p', {}, [saveProtection])
+        ]),
+        E('section', { 'class': 'cbi-section' }, [
+            E('h3', {}, _('Traffic shaping')),
+            E('p', {}, _('Choose the astrill interface and CAKE. Start with 90% of your measured VPN download and upload speeds in kbit/s.')),
+            E('a', { href: L.url('admin/network/sqm') }, _('Configure SQM QoS'))
         ]),
         E('section', { 'class': 'cbi-section' }, [
             E('h3', {}, _('Server favorites')), active, pick, ' ', use,
@@ -271,7 +299,7 @@ return view.extend({
         let running = false, changing = false, generation = 0;
 
         const rows = [
-            ['server', _('VPN server')], ['dns', _('Filter upstream DNS')],
+            ['server', _('VPN server')], ['dns', _('Profile DNS')],
             ['handshake', _('Last handshake')], ['received', _('Received')], ['sent', _('Sent')]
         ].map(function(entry) {
             fields[entry[0]] = E('div', { 'class': 'td' }, '—');

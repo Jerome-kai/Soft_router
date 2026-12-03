@@ -1,0 +1,1 @@
+iifname $lan_devices oifname != "astrill" counter drop comment "Astrill LAN egress guard"

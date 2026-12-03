@@ -16,7 +16,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from settings import DATA, RUNTIME, atomic, read_json
+from settings import DATA, RUNTIME, PROTECTION, atomic, read_json
 from profile_reader import parse_profile
 
 FAVORITES = DATA / "favorites"
@@ -25,6 +25,7 @@ MANIFEST = Path("/root/astrill-before-install/applied.sha256")
 PENDING = MANIFEST.with_suffix(".pending")
 LOCK = Path("/tmp/astrill-install.lock")
 METHODS = {"controls": {}, "pause": {}, "resume": {}, "allow": {"domains": "String"},
+           "protection": {"domains": "String", "quad9": False, "rebind": False},
            "favorite": {"name": "String"}, "import_profile": {"name": "String", "profile": "String"}}
 
 
@@ -137,6 +138,7 @@ def state():
         running = False
     return dict(names=sorted(p.name for p in FAVORITES.iterdir() if not p.name.startswith(".")),
                 active=run("uci", "-q", "get", "network.astrill.favorite"),
+                protection=read_json(DATA / "protection", PROTECTION),
                 allowed=read_json(DATA / "allow", []), running=running,
                 paused=max(0, math.ceil(read_json(RUNTIME / "pause", 0) - time.monotonic())),
                 blocked=count.get("count", 0) if count.get("day") == datetime.date.today().isoformat() else 0)
@@ -163,6 +165,11 @@ def execute(method, args):
             switch(args["name"])
         elif method == "import_profile":
             store(args["name"], args["profile"])
+        elif method == "protection":
+            if any(type(args[key]) is not bool for key in ("quad9", "rebind")) or not isinstance(args["domains"], str):
+                raise ValueError("Invalid protection settings.")
+            value = dict(quad9=args["quad9"], rebind=args["rebind"], denied=allowlist(args["domains"]))
+            atomic(DATA / "protection", json.dumps(value))
         elif method == "allow":
             atomic(DATA / "allow", json.dumps(allowlist(args["domains"])))
         elif method in ("pause", "resume"):

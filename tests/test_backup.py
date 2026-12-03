@@ -106,3 +106,14 @@ class RemoteTests(unittest.TestCase):
     def test_only_smb_accepted_and_forwarding_blocked(self):
         self.assertEqual(remote.INPUT.splitlines(), ['iifname "tailscale0" tcp dport 445 accept', 'iifname "tailscale0" drop'])
         self.assertEqual(remote.FORWARD.splitlines(), ['iifname "tailscale0" drop', 'oifname "tailscale0" drop'])
+
+    def test_only_one_tailnet_peer_gets_dashboard_access(self):
+        admin = '100.80.12.34'
+        rules = remote.access_rules(admin)
+        self.assertEqual(rules["input"].splitlines(), [
+            f'iifname "tailscale0" ip saddr {admin} tcp dport 443 accept', *remote.INPUT.splitlines()])
+        self.assertEqual(rules["forward"], remote.FORWARD)
+        self.assertEqual(remote.access_rules("")["input"], remote.INPUT)
+        for bad in ("192.168.1.2", "100.128.0.1", "0.0.0.0/0", "2001:db8::1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                remote.access_rules(bad)

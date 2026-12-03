@@ -19,6 +19,7 @@
           "down"
         ],
         "astrill.settings": [
+          "protection",
           "pause",
           "resume",
           "allow",

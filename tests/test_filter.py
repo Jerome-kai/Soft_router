@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import dns.message
 import dns.rcode
+import dns.rrset
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gateway"))
 import filter as gateway_dns
@@ -47,6 +48,45 @@ class FilterTest(unittest.TestCase):
             self.assertEqual(self.query_rcode(True), dns.rcode.NXDOMAIN)
         self.policy.flush()
         self.assertEqual(json.loads((self.root / "count").read_text())["count"], 2)
+
+    def configure(self, denied=(), quad9=False, rebind=True):
+        atomic(self.root / "protection", json.dumps(dict(denied=denied, quad9=quad9, rebind=rebind)))
+        self.policy.reload()
+
+    def inspect(self, rrtype, value, tcp=False):
+        query = dns.message.make_query("service.example", rrtype)
+        response = dns.message.make_response(query)
+        response.answer.append(dns.rrset.from_text("service.example.", 60, "IN", rrtype, value))
+        with patch.object(gateway_dns, "upstream", return_value=response):
+            packet = gateway_dns.answer(query.to_wire(), tcp, self.policy, ["192.0.2.1"])
+        return dns.message.from_wire(packet)
+
+    def test_inspection_udp_and_tcp(self):
+        for transport in (False, True):
+            for rrtype, value in (("A", "192.168.77.1"), ("AAAA", "::ffff:127.0.0.1"),
+                                  ("HTTPS", '1 . ipv4hint=10.1.2.3'), ("CNAME", "img.ads.example.")):
+                with self.subTest(rrtype=rrtype, tcp=transport):
+                    response = self.inspect(rrtype, value, transport)
+                    self.assertEqual(response.rcode(), dns.rcode.REFUSED)
+                    self.assertFalse(response.answer)
+            self.assertEqual(self.inspect("A", "1.2.3.4", transport).rcode(), dns.rcode.NOERROR)
+            self.assertEqual(self.inspect("URI", '1 2 "https://example.org/"', transport).rcode(), dns.rcode.NOERROR)
+
+    def test_custom_blocks_override_pause_and_exceptions(self):
+        atomic(self.root / "pause", str(time.monotonic() + 600))
+        atomic(self.root / "allow", '["ads.example", "service.example"]')
+        self.configure(denied=["ads.example"])
+        self.assertEqual(self.query_rcode(True), dns.rcode.NXDOMAIN)
+        self.assertEqual(self.inspect("CNAME", "other.ads.example.").rcode(), dns.rcode.REFUSED)
+        self.assertEqual(self.inspect("A", "10.1.2.3").rcode(), dns.rcode.NOERROR)
+
+    def test_threat_resolvers_fail_closed(self):
+        self.configure(quad9=True)
+        packet = dns.message.make_query("service.example", "A").to_wire()
+        with patch.object(gateway_dns, "upstream", side_effect=OSError) as forward:
+            reply = gateway_dns.answer(packet, False, self.policy, ["192.0.2.1"])
+        self.assertEqual(dns.message.from_wire(reply).rcode(), dns.rcode.SERVFAIL)
+        self.assertEqual([call.args[1] for call in forward.call_args_list], list(gateway_dns.SECURE_DNS))
 
     def test_missing_device_never_uses_default_socket(self):
         for tcp in (False, True):

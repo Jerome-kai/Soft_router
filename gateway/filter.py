@@ -13,11 +13,13 @@ from pathlib import Path
 
 import dns.flags
 import dns.message
+import dns.name
+import dns.rdatatype
 import dns.opcode
 import dns.query
 import dns.rcode
 
-from settings import DATA, RUNTIME, atomic, read_json
+from settings import DATA, RUNTIME, PROTECTION, SECURE_DNS, atomic, read_json
 
 BLOCKLIST = Path("/usr/share/astrill/adaway.hosts")
 PORT = 5354
@@ -32,6 +34,18 @@ def domains(path):
     if not entries:
         raise ValueError("Empty hosts list")
     return entries
+
+
+def matches(name, domains):
+    labels = name.rstrip(".").lower().split(".")
+    return any(".".join(labels[i:]) in domains for i in range(len(labels)))
+
+
+def internal_address(address):
+    ip = ipaddress.ip_address(address)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return not ip.is_global or ip.is_multicast
 
 
 class Policy:
@@ -49,20 +63,49 @@ class Policy:
     def reload(self):
         allowed = set(read_json(DATA / "allow", []))
         until = read_json(RUNTIME / "pause", 0)
+        protection = read_json(DATA / "protection", PROTECTION)
         with self.lock:
             self.allowed, self.until = allowed, until
+            self.denied = set(protection["denied"])
+            self.rebind, self.quad9 = protection["rebind"], protection["quad9"]
 
-    def rejects(self, qname):
-        labels = qname.rstrip(".").lower().split(".")
-        suffixes = [".".join(labels[i:]) for i in range(len(labels))]
+    def blocks_name(self, name):
+        return matches(name, self.denied) or (
+            time.monotonic() >= self.until and matches(name, self.blocked) and not matches(name, self.allowed)
+        )
+
+    def rejects(self, name):
         with self.lock:
-            if time.monotonic() < self.until or any(s in self.allowed for s in suffixes):
-                return False
-            if not any(s in self.blocked for s in suffixes):
+            if not self.blocks_name(name):
                 return False
             self.rollover()
             self.count += 1
             return True
+
+    def rejects_reply(self, query_name, reply):
+        with self.lock:
+            inspect_addresses = self.rebind and not matches(query_name, self.allowed)
+            # Inspect aliases and service bindings as well as ordinary address answers.
+            for section in (reply.answer, reply.additional):
+                for rrset in section:
+                    for record in rrset:
+                        target = getattr(record, "target", None)
+                        if isinstance(target, dns.name.Name) and self.blocks_name(target.to_text()):
+                            self.rollover()
+                            self.count += 1
+                            return True
+                        if inspect_addresses:
+                            addresses = []
+                            if rrset.rdtype in (dns.rdatatype.A, dns.rdatatype.AAAA):
+                                addresses.append(record.address)
+                            if rrset.rdtype in (dns.rdatatype.HTTPS, dns.rdatatype.SVCB):
+                                for param in record.params.values():
+                                    addresses.extend(getattr(param, "addresses", ()))
+                            if any(internal_address(ip) for ip in addresses):
+                                self.rollover()
+                                self.count += 1
+                                return True
+            return False
 
     def rollover(self):
         day = datetime.date.today().isoformat()
@@ -104,9 +147,12 @@ def answer(packet, tcp, policy, servers):
         reply.set_rcode(dns.rcode.NXDOMAIN)
     else:
         reply.set_rcode(dns.rcode.SERVFAIL)
-        for server in servers:
+        for server in (SECURE_DNS if policy.quad9 else servers):
             try:
                 forwarded = upstream(query, server, tcp)
+                if policy.rejects_reply(query.question[0].name.to_text(), forwarded):
+                    reply.set_rcode(dns.rcode.REFUSED)
+                    break
                 limit = 65535 if tcp else max(512, min(query.payload, 65507))
                 try:
                     return forwarded.to_wire(max_size=limit)

@@ -48,6 +48,11 @@ if [ "$2" = health ]; then
     elif sha256sum -c "$manifest" >/dev/null 2>&1; then baseline=match
     else baseline=changed
     fi
+    if nft list chain inet fw4 forward 2>/dev/null | grep -Fq 'drop comment "Astrill LAN egress guard"'; then
+        json_add_boolean guard 1
+    else
+        json_add_boolean guard 0
+    fi
     json_add_string baseline "$baseline"
     json_dump
     exit 0
