@@ -156,3 +156,17 @@ class MonitorTests(unittest.TestCase):
             monitor.serve()
             self.assertEqual([r["checkpointOK"] for r in reports], [False, False, True])
             self.assertEqual(save.call_count, 2)
+
+    def test_full_drive_during_flush_preserves_committed_checkpoint(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.multiple(monitor, LIVE=root/"live", HISTORY=root/"saved.gz", LEGACY_HISTORY=root/"old"):
+                self.assertTrue(monitor.checkpoint('{"retained":10}'))
+                original = monitor.HISTORY.read_bytes()
+                with patch.object(os, "fsync", side_effect=OSError(28, "No space")), redirect_stderr(StringIO()):
+                    self.assertFalse(monitor.checkpoint('{"retained":11}'))
+                self.assertEqual(monitor.HISTORY.read_bytes(), original)
+                self.assertEqual(list(root.iterdir()), [monitor.HISTORY])
+                self.assertEqual(monitor.load_state(), {"retained":10})

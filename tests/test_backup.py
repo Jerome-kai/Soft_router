@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -32,6 +33,31 @@ class ScheduleTests(unittest.TestCase):
             self.assertEqual(backup.read("result")["success"], 100)
             with patch.object(backup, "LOCK", Path(tmp) / "lock"), patch.object(backup.time, "time", return_value=dt.datetime(2026, 4, 5, 4).timestamp()):
                 self.assertTrue(backup.status()["missed"])
+
+    def test_concurrent_backup_is_busy_and_lock_is_released_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(backup, "LOCK", Path(tmp) / "backup.lock"):
+            with self.assertRaisesRegex(ValueError, "interrupted"), backup.lock():
+                with self.assertRaises(BlockingIOError), backup.lock():
+                    self.fail("A second backup acquired the lock")
+                raise ValueError("interrupted")
+            with backup.lock():
+                self.assertTrue(backup.LOCK.exists())
+
+    def test_log_failure_does_not_prevent_retry_or_hide_disk_error(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(backup, "STATE", Path(tmp)))
+            stack.enter_context(patch.object(backup.subprocess, "run", side_effect=FileNotFoundError("logger")))
+            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            disk = stack.enter_context(patch.object(backup, "storage", side_effect=ValueError("Drive2 missing")))
+            now = int(dt.datetime(2026, 4, 5, 4).timestamp())
+            stack.enter_context(patch.object(backup.time, "time", return_value=now))
+            backup.write("config", {"enabled": True, "since": 10})
+            backup.write("result", {"success": 100})
+            with self.assertRaisesRegex(ValueError, "Drive2 missing"):
+                backup.backup()
+            disk.assert_called_once()
+            self.assertEqual(backup.read("result")["success"], 100)
+            self.assertEqual(backup.read("result")["error"], "Drive2 missing")
 
     def test_refuses_same_physical_drive(self):
         @contextlib.contextmanager
@@ -82,6 +108,20 @@ class ArchiveTests(unittest.TestCase):
                 initial = json.loads(backup.restic(repo, "snapshots", "--json", "--tag", "nightly").stdout)[0]["id"]
             photo.unlink()
             notes.write_text("edited draft")
+            # Interrupt publication after restic writes a pending snapshot.
+            last_success = backup.read("result")["success"]
+            original = backup.restic
+            def interrupt_tag(repo, *args, **kw):
+                if args[0] == "tag":
+                    raise subprocess.CalledProcessError(1, ["restic", "tag"])
+                return original(repo, *args, **kw)
+            with patch.object(backup, "restic", side_effect=interrupt_tag):
+                with self.assertRaisesRegex(ValueError, "Restic did not complete"):
+                    backup.backup(True)
+            self.assertEqual(backup.read("result")["success"], last_success)
+            with storage({}, False) as (repo, _):
+                completed = json.loads(backup.restic(repo, "snapshots", "--json", "--tag", "nightly").stdout)
+                self.assertEqual([s["id"] for s in completed], [initial])
             backup.backup(True)
             backup.enable()
             with storage({}, False) as (repo, _):

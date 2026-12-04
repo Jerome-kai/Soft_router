@@ -155,7 +155,14 @@ def enable():
 
 
 def log(message):
-    subprocess.run(["logger", "-t", "astrill-backup", message], check=False)
+    try:
+        subprocess.run(["logger", "-t", "astrill-backup", message], timeout=3, check=True)
+    except (OSError, subprocess.SubprocessError):
+        # A logging failure must not interrupt a backup or mask its result.
+        try:
+            print(message, file=sys.stderr, flush=True)
+        except OSError:
+            pass
 
 
 def backup(force=False):
