@@ -356,7 +356,7 @@ return view.extend({
             E('h2', {}, _('Astrill VPN')),
             E('div', { 'class': 'cbi-section' }, [heading, detail, E('div', { 'class': 'table' }, rows)]),
             E('div', { 'class': 'cbi-page-actions' }, [toggle]),
-            traffic.element, gatewayControls(), healthPanel()
+            traffic.element, E('p', {}, E('a', {href: L.url('admin/services/astrill-statistics')}, _('Device usage, latency, outages and drive health'))), gatewayControls(), healthPanel()
         ]);
     }
 });

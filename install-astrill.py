@@ -241,7 +241,7 @@ if [ "$wifi_setup" = 1 ] && [ ! -f "$backup/wireless" ]; then
 fi
 for pkg in firewall network dhcp; do put_config "$stage" "$pkg"; done
 if [ "$wifi_setup" = 1 ]; then put_config "$stage" wireless; fi
-if ! fw4 check || ! /etc/init.d/astrill-filter enable || ! python3 /usr/lib/astrill/manage.py remember; then
+if ! fw4 check || ! /etc/init.d/astrill-filter enable || ! /etc/init.d/astrill-monitor enable || ! python3 /usr/lib/astrill/manage.py remember; then
     for pkg in network dhcp firewall; do put_config "$stage/previous" "$pkg"; done
     if [ "$wifi_setup" = 1 ]; then put_config "$backup" wireless; fi
     die "Router configuration or filter setup failed. Previous settings were restored."
@@ -300,6 +300,8 @@ echo "Recent WireGuard handshake, LAN policy route and VPN forwarding configurat
 
 # Each file has its own path in OpenWrt's LuCI / rpcd layout.
 UI_FILES = {
+    "statistics.js": "/www/luci-static/resources/view/astrill/statistics.js",
+    "astrill.statistics": "/usr/libexec/rpcd/astrill.statistics",
     "acl.json": "/usr/share/rpcd/acl.d/luci-app-astrill.json",
     "astrill.gateway": "/usr/libexec/rpcd/astrill.gateway",
     "dashboard.js": "/www/luci-static/resources/view/astrill/dashboard.js",
@@ -313,6 +315,8 @@ GATEWAY_FILES = {
     "manage.py": "/usr/lib/astrill/manage.py",
     "settings.py": "/usr/lib/astrill/settings.py",
     "profile_reader.py": "/usr/lib/astrill/profile_reader.py",
+    "monitor.py": "/usr/lib/astrill/monitor.py",
+    "astrill-monitor.init": "/etc/init.d/astrill-monitor",
     "filter.py": "/usr/lib/astrill/filter.py",
     "egress.nft": "/usr/share/astrill/egress.nft",
     "adaway.hosts": "/usr/share/astrill/adaway.hosts",
@@ -334,10 +338,15 @@ if [ ! -f /usr/share/luci/menu.d/luci-app-sqm.json ] || [ ! -x /usr/lib/sqm/run.
     apk update
     apk add luci-app-sqm sqm-scripts
 fi
+if [ -f /usr/lib/astrill-nas/setup.py ] && ! command -v smartctl >/dev/null; then
+    apk update
+    apk add smartmontools
+fi
 ("""]
     commands.append("umask 022")
     sources = [(project / "luci" / name, path) for name, path in UI_FILES.items()]
     sources += [(project / "gateway" / name, path) for name, path in GATEWAY_FILES.items()]
+    sources.append((project / "nas/volumes.py", "/usr/lib/astrill-nas/volumes.py"))
     for source, target in sources:
         data = base64.encodebytes(source.read_bytes()).decode("ascii").rstrip()
         mode = "755" if target.startswith(("/etc/init.d/", "/usr/libexec/rpcd/")) else "644"
@@ -366,7 +375,7 @@ if [ -x /etc/init.d/samba4 ]; then
 fi
 [ ! -f /etc/hotplug.d/mount/60-ksmbd ] || die "Disable automatic guest drive sharing before adding private shares."
 apk update
-apk add block-mount blkid kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-fs-exfat kmod-nls-utf8 python3 shadow-useradd ksmbd-server luci-app-ksmbd
+apk add smartmontools block-mount blkid kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-fs-exfat kmod-nls-utf8 python3 shadow-useradd ksmbd-server luci-app-ksmbd
 mkdir -p /usr/lib/astrill-nas /var/lock
 base64 -d > /usr/lib/astrill-nas/setup.py.new <<'NAS_HELPER'
 __NAS_HELPER__
@@ -379,6 +388,8 @@ echo "NAS tools installed. Opening drive setup."
 
 
 def nas_addon(files):
+    if "backup.py" in files:
+        files = {"volumes.py": "/usr/lib/astrill-nas/volumes.py", **files}
     base = Path(__file__).resolve().parent / "nas"
     steps = [MUTATE, """
 [ -f /usr/lib/astrill-nas/setup.py ] || die "Run --install-nas and enroll your drives first."
@@ -547,12 +558,17 @@ python3 /usr/lib/astrill-nas/history.py enable
 uci -q get network.astrill.filter_dns >/dev/null || die "Use --upgrade once to migrate DNS and favorites."
 __UI__
 /etc/init.d/astrill-filter restart
+/etc/init.d/astrill-monitor enable
+/etc/init.d/astrill-monitor restart
 /etc/init.d/rpcd restart
 echo "Sign in to LuCI and open Services > Astrill VPN."
 """
     elif args.restore:
         remove = "rm -f " + " ".join([*UI_FILES.values(), *GATEWAY_FILES.values()]) + " /tmp/luci-indexcache*"
         remove = "if [ -x /etc/init.d/astrill-filter ]; then /etc/init.d/astrill-filter stop; /etc/init.d/astrill-filter disable; fi\n" + remove
+        remove = ("if [ -x /etc/init.d/astrill-monitor ]; then /etc/init.d/astrill-monitor stop; "
+                  "/etc/init.d/astrill-monitor disable; fi\n"
+                  "nft delete table inet astrill_usage 2>/dev/null || true\n") + remove
         program = MUTATE + RESTORE.replace("schedule_reboot", remove + "\nschedule_reboot")
     else:
         program = VERIFY if args.verify else STATUS

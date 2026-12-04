@@ -9,6 +9,9 @@
         ],
         "astrill.settings": [
           "controls"
+        ],
+        "astrill.statistics": [
+          "status"
         ]
       }
     },

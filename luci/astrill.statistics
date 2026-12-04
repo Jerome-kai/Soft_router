@@ -1,0 +1,6 @@
+#!/bin/sh
+case "$1/$2" in
+    list/) echo '{"status":{}}' ;;
+    call/status) if [ -r /tmp/astrill-gateway/statistics.json ]; then cat /tmp/astrill-gateway/statistics.json; else echo '{}'; fi ;;
+    *) exit 1 ;;
+esac

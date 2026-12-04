@@ -56,6 +56,21 @@ Sign in to OpenWrt's LuCI web interface from the LAN and open **Services → Ast
 
 Choose **Run health check** for a snapshot of the WAN link, handshake, VPN default route, LAN policy rule and any changes to the saved installation settings. A **Review** result includes a suggested next step. **Save report** downloads the timestamp and six results as a text file, with no IP addresses, server name or VPN keys. These local checks complement the client exit-IP and kill-switch tests below.
 
+### Device usage, latency, availability and disk health
+
+Open **Services → Router statistics** from a phone or computer. The Astrill dashboard also links to it. New installs collect automatically. On an existing gateway running the previous release, run the following from the extracted project on your LAN computer. This updates the UI and starts the collector without rebooting.
+
+```sh
+python3 install-astrill.py --install-ui
+```
+
+* **Device usage** counts IPv4 bytes forwarded between the protected LAN and Astrill, with separate upload and download totals for today, this calendar week (Monday start) and this calendar month. Expand **Daily totals** for up to 35 router-local dates. Wired and Wi-Fi clients are identified by MAC address using DHCP and the neighbor table. Unidentified addresses and ambiguous address changes appear as IP rows. A device using a new randomized MAC appears separately. Local NAS transfers, router-originated downloads and direct Tailscale file access bypass these counters.
+* **Latency under load** measures a TCP connection to 1.1.1.1:443 once a minute, falling back to 9.9.9.9:443. The socket is pinned to Astrill. Compare the low-traffic median (under 1 Mbit/s combined) to the busy median (at least 5 Mbit/s) while uploading or downloading. Compare samples for the same probe and queue mode before and after enabling SQM. Sample counts are shown in parentheses. The last 30 readings also show intermediate loads. This measures a tunnel path. A particular game's server can have different latency.
+* **VPN availability** shows the percentage of observed minute samples that reached a probe in the last 24 hours, plus recent outages with start time and duration. WAN-down means the WAN interface reported down. With WAN up, the collector distinguishes a missing tunnel interface from two failed VPN probes. Upstream ISP or probe failures can also produce the latter. Manually stopping the tunnel counts as unavailable. Unobserved gaps are excluded. A gap during an outage marks its end time as uncertain.
+* **NAS health** checks the identity and mount of each enrolled drive every 15 minutes. It shows available space, total size, SMART pass/fail and temperature when the USB bridge exposes them. Alerts appear here and changes are sent to the router system log for a missing drive, less than 10% free, a failed SMART check, or a temperature of 55 °C or higher. A sleeping or unsupported disk may show SMART as unavailable. These are local alerts; no notification account is required.
+
+History starts at installation. The collector keeps minute samples for 24 hours and up to 512 outage intervals for 35 days (the page lists the newest 50). It updates RAM each minute and checkpoints aggregates and recent observations to the boot drive every 30 minutes and on orderly shutdown. Sudden power loss can lose the last interval. Traffic crossing a sampling boundary is credited to the local date on which it is read. No browsing history or packet payloads are recorded.
+
 ### Upgrade an existing gateway
 
 Use this upgrade to add the VPN egress guard, SQM controls and DNS protection to a router installed from an earlier project ZIP.

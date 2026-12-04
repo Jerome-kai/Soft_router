@@ -2,7 +2,27 @@
   "admin/services/astrill": {
     "title": "Astrill VPN",
     "order": 45,
-    "action": { "type": "view", "path": "astrill/dashboard" },
-    "depends": { "acl": [ "luci-app-astrill" ] }
+    "action": {
+      "type": "view",
+      "path": "astrill/dashboard"
+    },
+    "depends": {
+      "acl": [
+        "luci-app-astrill"
+      ]
+    }
+  },
+  "admin/services/astrill-statistics": {
+    "title": "Router statistics",
+    "order": 46,
+    "action": {
+      "type": "view",
+      "path": "astrill/statistics"
+    },
+    "depends": {
+      "acl": [
+        "luci-app-astrill"
+      ]
+    }
   }
 }
