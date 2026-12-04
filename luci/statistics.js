@@ -57,8 +57,10 @@ return view.extend({
             try {
                 const s = await status();
                 if (!s.at) { time.textContent = _('Waiting for the first sample…'); return; }
-                data = s;
                 time.textContent = (Date.now()/1000 - s.at > 150 ? _('Collector overdue. Last sample') : _('Last sample')) + ' · ' + stamp(s.at);
+                if (s.checkpointOK === false) time.textContent += ' · ' + _('History save failed. Check boot drive space.');
+                if (data && s.at === data.at) return;
+                data = s;
                 drawUsage();
                 const recentOpen = performance.querySelector('details')?.open;
                 performance.replaceChildren(

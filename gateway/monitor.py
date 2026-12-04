@@ -1,5 +1,6 @@
 """Read-only measurements for the protected LAN. No destinations or query logs."""
 import datetime as dt
+import gzip
 import json
 import os
 from pathlib import Path
@@ -12,11 +13,13 @@ import subprocess
 import sys
 import time
 import threading
+import zlib
 
 from settings import DATA, RUNTIME, atomic, read_json
 
 TABLE = "astrill_usage"
-HISTORY = DATA / "monitor.json"
+HISTORY = DATA / "monitor.json.gz"
+LEGACY_HISTORY = DATA / "monitor.json"
 LIVE = RUNTIME / "monitor.json"
 REPORT = RUNTIME / "statistics.json"
 NAS = Path("/usr/lib/astrill-nas")
@@ -55,6 +58,8 @@ def rules(lan, generation):
 def counters(lan):
     result = cmd("nft", "-nn", "list", "table", "inet", TABLE)
     table = result.stdout
+    if result.returncode == 0 and not re.search(r'comment "astrill-[a-f0-9]+"', table):
+        raise ValueError("Counter table is owned by another configuration")
     if result.returncode or f'iifname "{lan}" oifname "astrill"' not in table:
         generation = secrets.token_hex(8)
         replace = f"delete table inet {TABLE}\n" if result.returncode == 0 else ""
@@ -126,14 +131,24 @@ def add_usage(state, now, generation, rows, devices):
 def usage_periods(days, now):
     today = dt.date.fromtimestamp(now)
     periods = {}
+    ordered = sorted(days.items())
+    end = today.isoformat()
     for label, start in (("today", today), ("week", today - dt.timedelta(days=today.weekday())),
                          ("month", today.replace(day=1))):
         rows = {}
-        for date, entries in sorted(days.items()):
-            if start.isoformat() <= date <= today.isoformat():
+        begin = start.isoformat()
+        for date, entries in ordered:
+            if begin <= date <= end:
                 for key, (up, down, name, ip) in entries.items():
-                    item = rows.setdefault(key, dict(id=key, name="", up=0, down=0))
-                    item.update(up=item["up"] + up, down=item["down"] + down, name=name or item["name"], ip=ip)
+                    item = rows.get(key)
+                    if item is None:
+                        rows[key] = dict(id=key, name=name, up=up, down=down, ip=ip)
+                    else:
+                        item["up"] += up
+                        item["down"] += down
+                        item["ip"] = ip
+                        if name:
+                            item["name"] = name
         periods[label] = sorted(rows.values(), key=lambda r: r["up"] + r["down"], reverse=True)
     return periods
 
@@ -155,13 +170,13 @@ def probe():
 
 
 def connectivity():
+    rtt, target = probe()
+    if rtt is not None:
+        return "online", rtt, target
     try:
         wan = interface("wan").get("up")
     except (OSError, ValueError, subprocess.SubprocessError):
         wan = None
-    rtt, target = probe()
-    if rtt is not None:
-        return "online", rtt, target
     if wan is False:
         return "wan-down", None, None
     if wan is None:
@@ -213,7 +228,7 @@ def smart(device):
         temp = data.get("temperature", {}).get("current")
         if type(passed) is bool or isinstance(temp, (int, float)):
             return passed, temp
-        if "STANDBY MODE" in p.stdout.upper():
+        if data.get("power_mode") in ("STANDBY", "SLEEP") or "STANDBY MODE" in p.stdout.upper():
             break
     return None, None
 
@@ -225,12 +240,14 @@ def disk_health():
         sys.path.insert(0, str(NAS))
     import setup as nas
     from volumes import volume
-    found = nas.drives()
+    found = None
     disks = []
     for slot in (1, 2):
         uuid = nas.get(f"fstab.astrill_disk{slot}.uuid").lower()
         if not uuid:
             continue
+        if found is None:
+            found = nas.drives()
         row = dict(slot=slot, warnings=[], smart=None, temp=None)
         disks.append(row)
         try:
@@ -260,7 +277,8 @@ def sample(state, now):
         lan = interface("lan")["l3_device"]
         generation, rows = counters(lan)
         same = generation == state.get("generation")
-        delta = add_usage(state, now, generation, rows, identities(lan))
+        # Keep identity resolution current even for idle IPs when any clients exist.
+        delta = add_usage(state, now, generation, rows, identities(lan) if rows else {})
         if same and 0 < elapsed <= 150:
             rate = round(delta * 8 / elapsed / 1e6, 3)
         state["usageAt"] = now
@@ -282,8 +300,12 @@ def sample(state, now):
         for d in disks:
             prior = next((v for v in state.get("disks", []) if v["slot"] == d["slot"]), {})
             if d["warnings"] != prior.get("warnings", []):
-                cmd("logger", "-t", "astrill-monitor", "-p", "daemon.warning",
-                    f"Drive{d['slot']}: " + (", ".join(d["warnings"]) or "recovered"))
+                message = ", ".join(d["warnings"]) or "previous alerts no longer reported"
+                alert = f"NAS health (slot {d['slot']}): {message}"
+                try:
+                    cmd("logger", "-t", "astrill-monitor", "-p", "daemon.warning", alert, check=True)
+                except (OSError, subprocess.SubprocessError):
+                    print(alert, file=sys.stderr, flush=True)
         state.update(disks=disks, diskAt=now)
     samples = state["samples"]
     observed = [s for s in samples if s[1] != "unknown"]
@@ -296,16 +318,50 @@ def sample(state, now):
                 events=state["events"][-50:][::-1], disks=state.get("disks", []), diskAt=state.get("diskAt"))
 
 
+def load_state():
+    for path in (LIVE, HISTORY, LEGACY_HISTORY):
+        try:
+            if path == HISTORY:
+                with gzip.open(path, "rt", encoding="utf-8") as stream:
+                    state = json.load(stream)
+            else:
+                state = read_json(path, None)
+            if isinstance(state, dict):
+                return state
+        except FileNotFoundError:
+            pass
+        except (ValueError, OSError, EOFError, zlib.error) as error:
+            print(f"Cannot read monitor history {path.name}: {error}", file=sys.stderr, flush=True)
+    return {}
+
+
+def checkpoint(encoded):
+    try:
+        atomic(HISTORY, gzip.compress(encoded.encode(), compresslevel=1, mtime=0))
+    except OSError as error:
+        print(f"Cannot checkpoint monitor history: {error}", file=sys.stderr, flush=True)
+        return False
+    # The first successful checkpoint completes migration from the plain JSON file.
+    try:
+        LEGACY_HISTORY.unlink(missing_ok=True)
+    except OSError as error:
+        print(f"Cannot remove old monitor checkpoint: {error}", file=sys.stderr, flush=True)
+    return True
+
+
 def serve():
     for folder in (DATA, RUNTIME):
         folder.mkdir(mode=0o700, exist_ok=True)
-    state = read_json(LIVE, None)
-    if state is None:
-        state = read_json(HISTORY, {})
+    state = load_state()
+    # A disk may have been unplugged while the collector or router was off.
+    state.pop("diskAt", None)
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
-    saved = time.monotonic()
+    next_save = time.monotonic() + 1800
+    unsaved = False
+    save_ok = True
+    encoded = None
     try:
         while not stop.is_set():
             start = time.monotonic()
@@ -317,13 +373,17 @@ def serve():
             report = sample(state, now)
             encoded = json.dumps(state, separators=(",", ":"))
             atomic(LIVE, encoded)
+            unsaved = True
+            if start >= next_save:
+                save_ok = checkpoint(encoded)
+                unsaved = not save_ok
+                next_save = start + (1800 if save_ok else 300)
+            report["checkpointOK"] = save_ok
             atomic(REPORT, json.dumps(report, separators=(",", ":")))
-            if start - saved >= 1800:
-                atomic(HISTORY, encoded)
-                saved = start
             stop.wait(max(1, MINUTE - (time.monotonic() - start)))
     finally:
-        atomic(HISTORY, json.dumps(state, separators=(",", ":")))
+        if unsaved:
+            checkpoint(encoded)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 import contextlib
 import datetime as dt
 import os
+import json
+import tempfile
 import socket
 import sys
 import unittest
@@ -93,3 +95,64 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(monitor.parse_counters(table), ("ee", {"10.0.0.3":[100,0], "10.0.0.4":[99,810]}))
         with self.assertRaises(ValueError):
             monitor.rules('unexpected"interface', 'ee')
+
+    def test_history_migration_and_fallback(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch.multiple(monitor, LIVE=root/"live", HISTORY=root/"checkpoint.gz", LEGACY_HISTORY=root/"old.json"):
+                monitor.LEGACY_HISTORY.write_text('{"retained":123}')
+                self.assertEqual(monitor.load_state(), {"retained":123})
+                with patch.object(monitor, "atomic", side_effect=OSError("full")), redirect_stderr(StringIO()):
+                    self.assertFalse(monitor.checkpoint('{"retained":124}'))
+                self.assertTrue(monitor.LEGACY_HISTORY.exists())
+                self.assertTrue(monitor.checkpoint('{"retained":124}'))
+                self.assertFalse(monitor.LEGACY_HISTORY.exists())
+                self.assertEqual(monitor.load_state(), {"retained":124})
+                monitor.LIVE.write_text('{"retained":125}')
+                self.assertEqual(monitor.load_state(), {"retained":125})
+                monitor.LIVE.write_text("{")
+                with redirect_stderr(StringIO()):
+                    self.assertEqual(monitor.load_state(), {"retained":124})
+
+    def test_successful_probe_skips_wan_lookup(self):
+        with patch.object(monitor, "probe", return_value=(10, "1.1.1.1")), patch.object(monitor, "interface") as wan:
+            self.assertEqual(monitor.connectivity(), ("online", 10, "1.1.1.1"))
+            wan.assert_not_called()
+        with patch.object(monitor, "probe", return_value=(None, None)), patch.object(monitor, "interface", return_value={"up":False}):
+            self.assertEqual(monitor.connectivity()[0], "wan-down")
+
+    def test_no_disks_enrolled_skips_scan(self):
+        with patch.object(monitor, "NAS", ROOT/"nas"), patch.object(nas, "get", return_value=""), patch.object(nas, "drives") as scan:
+            self.assertEqual(monitor.disk_health(), [])
+            scan.assert_not_called()
+
+    def test_foreign_table_preserved_on_interface_change(self):
+        with patch.object(monitor, "cmd") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "table inet astrill_usage { }"
+            with self.assertRaisesRegex(ValueError, "another configuration"):
+                monitor.counters("br-lan")
+            run.assert_called_once()
+
+    def test_failed_save_retries_while_publishing_and_rechecks_disks(self):
+        # Fast-forward the sampler to its checkpoint, a normal tick, and its retry.
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root = Path(tmp)
+            stack.enter_context(patch.multiple(monitor, DATA=root, RUNTIME=root, LIVE=root/"live", REPORT=root/"report"))
+            stack.enter_context(patch.object(monitor, "load_state", return_value={"diskAt": 10}))
+            stack.enter_context(patch.object(monitor.signal, "signal"))
+            stop = stack.enter_context(patch.object(monitor.threading, "Event")).return_value
+            stop.is_set.side_effect = [False, False, False, True]
+            stack.enter_context(patch.object(monitor.time, "monotonic", side_effect=[0,1800,1800,1860,1860,2100,2100]))
+            save = stack.enter_context(patch.object(monitor, "checkpoint", side_effect=[False, True]))
+            reports = []
+            stop.wait.side_effect = lambda _: reports.append(json.loads(monitor.REPORT.read_text()))
+            def collect(state, _now):
+                self.assertNotIn("diskAt", state)
+                return {"tick": len(reports)}
+            stack.enter_context(patch.object(monitor, "sample", side_effect=collect))
+            monitor.serve()
+            self.assertEqual([r["checkpointOK"] for r in reports], [False, False, True])
+            self.assertEqual(save.call_count, 2)
