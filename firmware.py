@@ -43,7 +43,16 @@ def download(board, directory):
         with urlopen(url, timeout=60) as response, temporary.open("wb") as output:
             if digest(response, output) != expected:
                 raise ValueError("Firmware checksum mismatch. Download the image again.")
-        os.replace(temporary, target)
+        # Publish without overwriting a file created while the download was in progress.
+        try:
+            if os.name == "nt":
+                os.rename(temporary, target)
+            else:
+                os.link(temporary, target)
+        except FileExistsError:
+            with target.open("rb") as existing:
+                if digest(existing) != expected:
+                    raise ValueError(f"A different file already exists at {target}. Choose another folder.") from None
     finally:
         temporary.unlink(missing_ok=True)
     return target

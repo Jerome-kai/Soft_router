@@ -31,6 +31,24 @@ class FirmwareTests(unittest.TestCase):
                 firmware.download("r5c", self.directory)
         self.assertEqual(list(self.directory.iterdir()), [])
 
+    def test_file_appearing_during_download(self):
+        path = self.directory / "board.img.gz"
+        for concurrent in (b"existing", b"image"):
+            with self.subTest(concurrent=concurrent):
+                def fetch(*args, **kwargs):
+                    path.write_bytes(concurrent)
+                    return io.BytesIO(b"image")
+
+                with patch.object(firmware, "urlopen", side_effect=fetch):
+                    if concurrent == b"image":
+                        self.assertEqual(firmware.download("r5c", self.directory), path)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "already exists"):
+                            firmware.download("r5c", self.directory)
+                self.assertEqual(path.read_bytes(), concurrent)
+                self.assertEqual(list(self.directory.iterdir()), [path])
+                path.unlink()
+
     def test_different_existing_file_is_preserved(self):
         path = self.directory / "board.img.gz"
         path.write_bytes(b"existing")

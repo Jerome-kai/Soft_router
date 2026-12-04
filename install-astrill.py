@@ -39,9 +39,21 @@ lock=/tmp/astrill-install.lock
 mkdir "$lock" || die "An install is active. If a previous session was interrupted, reboot before retrying."
 stage=$(mktemp -d)
 backup=/root/astrill-before-install
-cleanup() { rm -rf "$stage"; rmdir "$lock"; }
+recovery=/etc/uci-defaults/99-astrill-rollback
+pending=/etc/config/.astrill-pending
+cleanup() {
+    status=$?
+    if [ -d "$pending" ]; then
+        sh "$recovery" || echo "Configuration rollback pending. Free space and retry the installer." >&2
+        status=1
+    fi
+    rm -rf "$stage"
+    rmdir "$lock"
+    exit "$status"
+}
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+if [ -d "$pending" ]; then sh "$recovery"; fi
 for pkg in firewall network dhcp; do
     [ -z "$(uci changes "$pkg")" ] || die "Apply or discard pending LuCI edits before continuing."
 done
@@ -116,6 +128,70 @@ if [ -f /root/astrill-before-install/wifi-applied ]; then
     [ "$up" = 1 ] || die "Wi-Fi is not up on the protected LAN. Check the radio in LuCI > Network > Wireless, then retry."
     echo "Wi-Fi access point $ssid verified on $lan_dev."
 fi
+"""
+
+APPLY_CONFIG = r"""
+# Apply on boot so existing direct-WAN conntrack sessions are cleared.
+packages="firewall network dhcp"
+if [ "$wifi_setup" = 1 ]; then packages="$packages wireless"; fi
+# Keep rollback files on persistent storage. OpenWrt runs uci-defaults before
+# starting networking, including after an unexpected reboot during this install.
+rm -rf "$pending.new" "$pending.done"
+mkdir "$pending.new"
+for pkg in $packages; do cp -p "/etc/config/$pkg" "$pending.new/$pkg"; done
+for file in applied.sha256 wireless wifi-applied; do
+    if [ -e "$backup/$file" ]; then
+        cp -p "$backup/$file" "$pending.new/old-$file"
+    else
+        touch "$pending.new/absent-$file"
+    fi
+done
+cat > "$pending.new/rollback" <<'ROLLBACK'
+#!/bin/sh
+pending=/etc/config/.astrill-pending
+backup=/root/astrill-before-install
+if [ -d "$pending" ]; then
+    for pkg in firewall network dhcp wireless; do
+        if [ -f "$pending/$pkg" ]; then
+            mv -f "$pending/$pkg" "/etc/config/$pkg" || exit 1
+        fi
+    done
+    for file in applied.sha256 wireless wifi-applied; do
+        if [ -f "$pending/old-$file" ]; then
+            mv -f "$pending/old-$file" "$backup/$file" || exit 1
+        elif [ -f "$pending/absent-$file" ]; then
+            rm -f "$backup/$file" || exit 1
+        fi
+    done
+    sync
+    rm -r "$pending" || exit 1
+fi
+ROLLBACK
+mv "$pending.new/rollback" "$recovery"
+sync
+mv "$pending.new" "$pending"
+sync
+if [ "$wifi_setup" = 1 ] && [ ! -f "$backup/wireless" ]; then
+    cp /etc/config/wireless "$backup/wireless.new"
+    mv "$backup/wireless.new" "$backup/wireless"
+fi
+for pkg in $packages; do put_config "$stage" "$pkg"; done
+fw4 check
+/etc/init.d/astrill-filter enable
+/etc/init.d/astrill-monitor enable
+sha256sum /etc/config/firewall /etc/config/network /etc/config/dhcp > "$backup/applied.sha256.new"
+mv "$backup/applied.sha256.new" "$backup/applied.sha256"
+if [ "$wifi_setup" = 1 ]; then
+    touch "$backup/wifi-applied"
+""" + WIFI_INFO + r"""
+fi
+python3 /usr/lib/astrill/manage.py remember
+sync
+mv "$pending" "$pending.done"
+sync
+rm -rf "$pending.done"
+rm -f "$recovery"
+schedule_reboot
 """
 
 INSTALL = r"""
@@ -232,28 +308,7 @@ uci -c "$stage" -t "$stage/delta" set "network.astrill.filter_dns=$dns"
 uci -c "$stage" -t "$stage/delta" set "network.astrill.favorite=$active_name"
 uci -q -c "$stage" -t "$stage/delta" delete network.lan.ip6assign || true
 uci -c "$stage" -t "$stage/delta" commit network
-# Apply on boot so existing direct-WAN conntrack sessions are cleared.
-mkdir "$stage/previous"
-for pkg in firewall network dhcp; do cp "/etc/config/$pkg" "$stage/previous/$pkg"; done
-if [ "$wifi_setup" = 1 ] && [ ! -f "$backup/wireless" ]; then
-    cp /etc/config/wireless "$backup/wireless.new"
-    mv "$backup/wireless.new" "$backup/wireless"
-fi
-for pkg in firewall network dhcp; do put_config "$stage" "$pkg"; done
-if [ "$wifi_setup" = 1 ]; then put_config "$stage" wireless; fi
-if ! fw4 check || ! /etc/init.d/astrill-filter enable || ! /etc/init.d/astrill-monitor enable || ! python3 /usr/lib/astrill/manage.py remember; then
-    for pkg in network dhcp firewall; do put_config "$stage/previous" "$pkg"; done
-    if [ "$wifi_setup" = 1 ]; then put_config "$backup" wireless; fi
-    die "Router configuration or filter setup failed. Previous settings were restored."
-fi
-sha256sum /etc/config/firewall /etc/config/network /etc/config/dhcp > "$backup/applied.sha256.new"
-mv "$backup/applied.sha256.new" "$backup/applied.sha256"
-if [ "$wifi_setup" = 1 ]; then
-    touch "$backup/wifi-applied"
-""" + WIFI_INFO + r"""
-fi
-schedule_reboot
-"""
+""" + APPLY_CONFIG
 
 RESTORE = r"""
 [ -d "$backup" ] || die "No pre-install backup on this router."
@@ -512,6 +567,7 @@ auto_wifi=no
 [ -f /usr/lib/astrill/manage.py ] || die "Upgrade the gateway first."
 result=$(python3 /usr/lib/astrill/manage.py call import_profile <<'FAVORITE'
 __PAYLOAD__
+FAVORITE
 )
 echo "$result"
 [ "$(echo "$result" | jsonfilter -e '@.ok')" = true ]
@@ -567,8 +623,7 @@ echo "Sign in to LuCI and open Services > Astrill VPN."
         remove = "rm -f " + " ".join([*UI_FILES.values(), *GATEWAY_FILES.values()]) + " /tmp/luci-indexcache*"
         remove = "if [ -x /etc/init.d/astrill-filter ]; then /etc/init.d/astrill-filter stop; /etc/init.d/astrill-filter disable; fi\n" + remove
         remove = ("if [ -x /etc/init.d/astrill-monitor ]; then /etc/init.d/astrill-monitor stop; "
-                  "/etc/init.d/astrill-monitor disable; fi\n"
-                  "nft delete table inet astrill_usage 2>/dev/null || true\n") + remove
+                  "/etc/init.d/astrill-monitor disable; fi\n") + remove
         program = MUTATE + RESTORE.replace("schedule_reboot", remove + "\nschedule_reboot")
     else:
         program = VERIFY if args.verify else STATUS
